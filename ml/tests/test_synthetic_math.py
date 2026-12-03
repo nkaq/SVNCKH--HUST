@@ -10,6 +10,7 @@ from ml.features.vibration_time import extract_vibration_time_features
 from ml.features.vibration_spectral import (
     extract_vibration_spectral_features,
     compute_spectral_psd,
+    _one_sided_amplitude,
 )
 from ml.features.current import extract_current_features
 from ml.features.rpm import extract_rpm_features
@@ -325,6 +326,89 @@ def test_10_one_sided_psd_conserves_energy_for_even_and_odd_N(N):
     assert np.isclose(got, expected, rtol=1e-9)
 
 
+@pytest.mark.parametrize(
+    "N,expected_scale",
+    [
+        (256, [1.0] + [2.0] * 127 + [1.0]),
+        (255, [1.0] + [2.0] * 127),
+    ],
+    ids=["even-dc-and-nyquist-excluded", "odd-dc-only-excluded"],
+)
+def test_one_sided_amplitude_scales_dc_and_ac_bins_by_fft_parity(N, expected_scale):
+    amplitudes = _one_sided_amplitude(np.ones(N // 2 + 1), sum_w=1.0, n_samples=N)
+
+    assert np.allclose(amplitudes, expected_scale)
+
+
+@pytest.mark.parametrize("N", [256, 255], ids=["even", "odd"])
+def test_f17_f23_f24_and_f34_amplitudes_match_bin_centered_sinusoids(N):
+    fs = 128.0
+    freq_1x = 20 * fs / N
+    freq_2x = 40 * fs / N
+    t = np.arange(N) / fs
+    vibration = 1.25 * np.sin(2 * np.pi * freq_1x * t) + 0.75 * np.sin(2 * np.pi * freq_2x * t)
+    zeros = np.zeros_like(vibration)
+    rpm = freq_1x * 60.0
+
+    vibration_features = extract_vibration_spectral_features(
+        vibration,
+        zeros,
+        zeros,
+        fs=fs,
+        rpm=rpm,
+        harmonic_tol_hz=0.1,
+        spectral_search_band_hz=(freq_1x - 0.2, freq_1x + 0.2),
+    )
+    current_features = extract_current_features(
+        4.0 + 0.8 * np.cos(2 * np.pi * freq_1x * t),
+        fs=fs,
+        rpm=rpm,
+        harmonic_tol_hz=0.1,
+    )
+
+    assert vibration_features["F17_STATUS"] == "VALID"
+    assert np.isclose(vibration_features["F17"], 1.25, rtol=0.02)
+    assert vibration_features["F23_STATUS"] == "VALID"
+    assert np.isclose(vibration_features["F23"], 1.25, rtol=0.02)
+    assert vibration_features["F24_STATUS"] == "VALID"
+    assert np.isclose(vibration_features["F24"], 0.75, rtol=0.02)
+    assert current_features["F34_STATUS"] == "VALID"
+    assert np.isclose(current_features["F34"], 0.8, rtol=0.02)
+
+
+def test_nyquist_cosine_amplitude_is_not_doubled():
+    fs, N, amplitude = 128.0, 256, 1.5
+    nyquist_cosine = amplitude * (-1.0) ** np.arange(N)
+    zeros = np.zeros_like(nyquist_cosine)
+
+    freqs, _, amp_env, status = compute_spectral_psd(nyquist_cosine, zeros, zeros, fs)
+    vibration_features = extract_vibration_spectral_features(
+        nyquist_cosine,
+        zeros,
+        zeros,
+        fs=fs,
+        rpm=1920.0,
+        harmonic_tol_hz=0.1,
+        spectral_search_band_hz=(60.0, fs / 2.0),
+    )
+    current_features = extract_current_features(
+        4.0 + nyquist_cosine,
+        fs=fs,
+        rpm=3840.0,
+        harmonic_tol_hz=0.1,
+    )
+
+    assert status == "VALID"
+    assert freqs[-1] == fs / 2.0
+    assert np.isclose(amp_env[-1], amplitude, rtol=1e-12)
+    assert vibration_features["F17_STATUS"] == "VALID"
+    assert np.isclose(vibration_features["F17"], amplitude, rtol=1e-12)
+    assert vibration_features["F24_STATUS"] == "VALID"
+    assert np.isclose(vibration_features["F24"], amplitude, rtol=1e-12)
+    assert current_features["F34_STATUS"] == "VALID"
+    assert np.isclose(current_features["F34"], amplitude, rtol=1e-12)
+
+
 def test_11_f50_requires_matching_sampling_rates_and_lengths():
     """F50 phải kiểm fs_cur; timestamps 'tình cờ' khớp nhưng fs khác nhau vẫn phải bị từ chối."""
     np.random.seed(42)
@@ -366,6 +450,47 @@ def test_12_f36_is_time_weighted_median_not_pulse_median():
     # Tốc độ không đổi -> median = giá trị đó
     feats_const = extract_rpm_features([0.0, 0.1, 0.2, 0.3, 0.4], pulses_per_rev=1)
     assert np.isclose(feats_const["F36"], 600.0, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "timestamps",
+    [
+        [0.0, np.nan, 1.0],
+        [0.0, np.inf, 2.0],
+        [-np.inf, 0.0, 1.0],
+        [0.0, 1e-320, 2e-320],
+        [-1e308, 1e308],
+    ],
+)
+def test_rpm_rejects_non_finite_timestamps_intervals_and_results(timestamps):
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        features = extract_rpm_features(timestamps, pulses_per_rev=1)
+
+    for index in range(35, 41):
+        fid = f"F{index:02d}"
+        assert features[fid] is None
+        assert "NOT_COMPUTABLE" in features[f"{fid}_STATUS"]
+
+
+def test_rpm_non_finite_derived_statistics_are_not_marked_valid():
+    features = extract_rpm_features([0.0, 1e-200, 3e-200], pulses_per_rev=1)
+
+    assert features["F35_STATUS"] == "VALID"
+    assert features["F37"] is None
+    assert "NOT_COMPUTABLE" in features["F37_STATUS"]
+    assert features["F40"] is None
+    assert "NOT_COMPUTABLE" in features["F40_STATUS"]
+
+
+def test_f34_low_rpm_does_not_use_dc_bin():
+    fs = 1000.0
+    t = np.arange(1000) / fs
+    current = 5.0 + 0.1 * np.sin(2 * np.pi * t)
+
+    features = extract_current_features(current, fs=fs, rpm=6.0, harmonic_tol_hz=0.5)
+
+    assert features["F34"] is None
+    assert "NOT_COMPUTABLE" in features["F34_STATUS"]
 
 @pytest.mark.parametrize("timestamps", [[0, np.nan], [0, np.inf], [0, 0], [1, 0]])
 def test_f49_rejects_bad_motor_timebase_through_pipeline(timestamps):
@@ -428,3 +553,146 @@ def test_f33_ignores_stronger_peak_outside_explicit_band():
         result = extract_current_features(x, fs=1000, current_search_band_hz=band)
         assert result["F33"] is None
         assert result["F33_STATUS"].startswith("NOT_COMPUTABLE")
+
+
+def test_f33_one_sided_psd_does_not_double_nyquist():
+    fs = 1024
+    t = np.arange(fs) / fs
+    current = np.sin(2 * np.pi * 400 * t) + 0.6 * np.cos(2 * np.pi * 512 * t)
+    result = extract_current_features(current, fs=fs, current_search_band_hz=(395, 512))
+    # Nyquist has the larger FFT magnitude, while one-sided PSD doubles the 400 Hz bin.
+    assert result["F33_STATUS"] == "VALID"
+    assert result["F33"] == 400
+
+
+@pytest.mark.parametrize("pulses_per_rev", [np.inf, np.nan, True, False, -1, 0, 1.5])
+def test_rpm_rejects_invalid_pulses_per_revolution(pulses_per_rev):
+    features = extract_rpm_features([0.0, 0.1, 0.2], pulses_per_rev=pulses_per_rev)
+
+    for index in range(35, 41):
+        fid = f"F{index:02d}"
+        assert features[fid] is None
+        assert "NOT_COMPUTABLE" in features[f"{fid}_STATUS"]
+
+
+@pytest.mark.parametrize("timestamps", [[[0.0, 1.0], [2.0, 3.0]], [0.0, "not-a-number"]])
+def test_rpm_rejects_bad_timestamp_shape_or_conversion(timestamps):
+    features = extract_rpm_features(timestamps, pulses_per_rev=1)
+
+    for index in range(35, 41):
+        fid = f"F{index:02d}"
+        assert features[fid] is None
+        assert "NOT_COMPUTABLE" in features[f"{fid}_STATUS"]
+
+
+@pytest.mark.parametrize(
+    "parameter,value",
+    [
+        ("rpm", np.nan), ("rpm", np.inf), ("rpm", 0), ("rpm", -1),
+        ("fs", np.nan), ("fs", np.inf), ("fs", 0), ("fs", -1), ("fs", "invalid"),
+        ("harmonic_tol_hz", np.nan), ("harmonic_tol_hz", np.inf),
+        ("harmonic_tol_hz", 0), ("harmonic_tol_hz", -1),
+    ],
+)
+def test_f34_rejects_non_finite_or_non_positive_configuration(parameter, value):
+    t = np.arange(256) / 128.0
+    current = np.cos(2 * np.pi * 20 * t)
+    config = {"rpm": 1200.0, "fs": 128.0, "harmonic_tol_hz": 0.5}
+    config[parameter] = value
+
+    features = extract_current_features(current, **config)
+
+    assert features["F34"] is None
+    assert "NOT_COMPUTABLE" in features["F34_STATUS"]
+
+
+def test_f34_rejects_target_above_nyquist_even_if_tolerance_overlaps_valid_bins():
+    fs = 128.0
+    t = np.arange(256) / fs
+    current = np.cos(2 * np.pi * 64 * t)
+
+    features = extract_current_features(current, fs=fs, rpm=3870.0, harmonic_tol_hz=1.0)
+
+    assert features["F34"] is None
+    assert "NOT_COMPUTABLE" in features["F34_STATUS"]
+    assert "NYQUIST" in features["F34_STATUS"]
+
+
+@pytest.mark.parametrize(
+    "rpm,harmonic_tol_hz",
+    [(3840.0, 0.5), (1200.0, 0.5)],
+    ids=["exactly-at-nyquist", "ordinary-valid-target"],
+)
+def test_f34_accepts_nyquist_boundary_and_ordinary_target(rpm, harmonic_tol_hz):
+    fs = 128.0
+    t = np.arange(256) / fs
+    target_hz = rpm / 60.0
+    current = np.cos(2 * np.pi * target_hz * t)
+
+    features = extract_current_features(current, fs=fs, rpm=rpm, harmonic_tol_hz=harmonic_tol_hz)
+
+    assert features["F34_STATUS"] == "VALID"
+    assert np.isfinite(features["F34"])
+
+
+@pytest.mark.parametrize("parameter,value", [
+    ("rpm", np.nan), ("rpm", np.inf), ("rpm", 0), ("rpm", -1),
+    ("harmonic_tol_hz", np.nan), ("harmonic_tol_hz", np.inf),
+    ("harmonic_tol_hz", 0), ("harmonic_tol_hz", -1),
+])
+def test_vibration_harmonics_reject_non_finite_or_non_positive_configuration(parameter, value):
+    fs = 128.0
+    t = np.arange(256) / fs
+    signal = np.sin(2 * np.pi * 20 * t)
+    config = {"fs": fs, "rpm": 1200.0, "harmonic_tol_hz": 0.5}
+    config[parameter] = value
+
+    features = extract_vibration_spectral_features(signal, np.zeros_like(signal), np.zeros_like(signal), **config)
+
+    for fid in ("F23", "F24"):
+        assert features[fid] is None
+        assert "NOT_COMPUTABLE" in features[f"{fid}_STATUS"]
+
+
+def test_f23_and_f24_nyquist_validation_is_independent():
+    fs = 128.0
+    t = np.arange(256) / fs
+    signal = np.sin(2 * np.pi * 35 * t)
+
+    # 1X is representable, but 2X is above Nyquist; its tolerance overlaps valid bins.
+    f24_out = extract_vibration_spectral_features(
+        signal, np.zeros_like(signal), np.zeros_like(signal),
+        fs=fs, rpm=2100.0, harmonic_tol_hz=10.0,
+    )
+    assert f24_out["F23_STATUS"] == "VALID"
+    assert f24_out["F24"] is None
+    assert "NYQUIST" in f24_out["F24_STATUS"]
+
+    # 1X itself is above Nyquist; neither feature may become valid from overlapping bins.
+    f23_out = extract_vibration_spectral_features(
+        signal, np.zeros_like(signal), np.zeros_like(signal),
+        fs=fs, rpm=3900.0, harmonic_tol_hz=2.0,
+    )
+    for fid in ("F23", "F24"):
+        assert f23_out[fid] is None
+        assert "NYQUIST" in f23_out[f"{fid}_STATUS"]
+
+
+def test_f23_and_f24_accept_nyquist_boundary_and_ordinary_targets():
+    fs = 128.0
+    t = np.arange(256) / fs
+    signal = np.sin(2 * np.pi * 20 * t)
+
+    ordinary = extract_vibration_spectral_features(
+        signal, np.zeros_like(signal), np.zeros_like(signal),
+        fs=fs, rpm=1200.0, harmonic_tol_hz=0.5,
+    )
+    assert ordinary["F23_STATUS"] == "VALID"
+    assert ordinary["F24_STATUS"] == "VALID"
+
+    at_nyquist = extract_vibration_spectral_features(
+        signal, np.zeros_like(signal), np.zeros_like(signal),
+        fs=fs, rpm=1920.0, harmonic_tol_hz=0.5,
+    )
+    assert at_nyquist["F23_STATUS"] == "VALID"
+    assert at_nyquist["F24_STATUS"] == "VALID"

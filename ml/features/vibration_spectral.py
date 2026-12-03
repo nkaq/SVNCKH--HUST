@@ -4,7 +4,7 @@ Mục đích: Tính toán các đặc trưng rung động miền tần số (F16
 Đặc tả:
   - F16: Dominant Vibration Frequency = argmax PSD trong dải tìm kiếm phổ spectral_search_band_hz [f_lo, f_hi]
          (config PENDING; thiếu -> NOT_COMPUTABLE, không tự đoán dải)
-  - F17: Dominant Spectral Peak Amplitude tại bin F16 (chuẩn hóa Coherent Gain 2/sum(w), không chia sqrt(3))
+  - F17: Dominant Spectral Peak Amplitude tại bin F16 (bù Coherent Gain; không nhân đôi DC/Nyquist chẵn)
   - F18: Spectral Centroid (toàn phổ (0, Nyquist])
   - F19: Normalized Spectral Entropy (toàn phổ (0, Nyquist])
   - F20, F21, F22: Low/Mid/High band Energy = sum(PSD_one_sided * df)  -> đơn vị (m/s^2)^2 (ĐÃ tích phân, không còn /Hz)
@@ -20,6 +20,18 @@ Quy ước dải (bands_config, spectral_search_band_hz):
 """
 
 import numpy as np
+
+
+def _finite_positive_float(value):
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    try:
+        numeric_value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if np.isfinite(numeric_value) and numeric_value > 0:
+        return numeric_value
+    return None
 
 
 def _resolve_band(band, nyquist):
@@ -52,6 +64,14 @@ def _band_mask(freqs, f_lo, f_hi, upper_inclusive):
     if upper_inclusive:
         return (freqs >= f_lo) & (freqs <= f_hi)
     return (freqs >= f_lo) & (freqs < f_hi)
+
+
+def _one_sided_amplitude(fft_values, sum_w, n_samples):
+    scale = np.full(fft_values.shape, 2.0)
+    scale[0] = 1.0
+    if n_samples % 2 == 0:
+        scale[-1] = 1.0
+    return scale * np.abs(fft_values) / sum_w
 
 
 def compute_spectral_psd(acc_x, acc_y, acc_z, fs):
@@ -105,11 +125,11 @@ def compute_spectral_psd(acc_x, acc_y, acc_z, fs):
     else:
         psd_one_sided[1:] *= 2.0
 
-    # 2. Biên độ đỉnh chuẩn hóa Coherent Gain: Amp_k = 2 * |FFT_k| / sum(w)
+    # 2. Biên độ một phía bù Coherent Gain, không nhân đôi DC/Nyquist chẵn.
     # Lấy envelope lớn nhất trên các trục để bảo toàn đúng biên độ sóng sin 1 trục
-    amp_x = (2.0 * np.abs(fft_x)) / sum_w
-    amp_y = (2.0 * np.abs(fft_y)) / sum_w
-    amp_z = (2.0 * np.abs(fft_z)) / sum_w
+    amp_x = _one_sided_amplitude(fft_x, sum_w, N)
+    amp_y = _one_sided_amplitude(fft_y, sum_w, N)
+    amp_z = _one_sided_amplitude(fft_z, sum_w, N)
     amp_envelope = np.sqrt(amp_x**2 + amp_y**2 + amp_z**2)
 
     return freqs, psd_one_sided, amp_envelope, "VALID"
@@ -208,36 +228,40 @@ def extract_vibration_spectral_features(acc_x, acc_y, acc_z, fs=None, rpm=None, 
             res[f"{fid}_STATUS"] = "VALID"
 
     # F23, F24: 1X, 2X Rotational Harmonic Amplitude
-    if rpm is None or rpm <= 0:
+    rpm_value = _finite_positive_float(rpm)
+    harmonic_tol_value = _finite_positive_float(harmonic_tol_hz)
+    if rpm_value is None:
         res["F23"] = None
-        res["F23_STATUS"] = "NOT_COMPUTABLE (Thiếu RPM hợp lệ > 0)"
+        res["F23_STATUS"] = "NOT_COMPUTABLE (RPM phải hữu hạn và dương)"
         res["F24"] = None
-        res["F24_STATUS"] = "NOT_COMPUTABLE (Thiếu RPM hợp lệ > 0)"
-    elif harmonic_tol_hz is None or harmonic_tol_hz <= 0:
+        res["F24_STATUS"] = "NOT_COMPUTABLE (RPM phải hữu hạn và dương)"
+    elif harmonic_tol_value is None:
         res["F23"] = None
-        res["F23_STATUS"] = "NOT_COMPUTABLE (Thiếu tham số dung sai harmonic_tol_hz)"
+        res["F23_STATUS"] = "NOT_COMPUTABLE (harmonic_tol_hz phải hữu hạn và dương)"
         res["F24"] = None
-        res["F24_STATUS"] = "NOT_COMPUTABLE (Thiếu tham số dung sai harmonic_tol_hz)"
+        res["F24_STATUS"] = "NOT_COMPUTABLE (harmonic_tol_hz phải hữu hạn và dương)"
     else:
-        f1x = rpm / 60.0
+        f1x = rpm_value / 60.0
         f2x = 2.0 * f1x
-        delta = float(harmonic_tol_hz)
+        delta = harmonic_tol_value
 
-        mask_1x = (f_sub >= f1x - delta) & (f_sub <= f1x + delta)
-        mask_2x = (f_sub >= f2x - delta) & (f_sub <= f2x + delta)
+        for fid, harmonic, target_hz in (("F23", "1X", f1x), ("F24", "2X", f2x)):
+            if not np.isfinite(target_hz) or target_hz > nyquist:
+                res[fid] = None
+                res[f"{fid}_STATUS"] = (
+                    f"NOT_COMPUTABLE ({harmonic}_TARGET_ABOVE_NYQUIST: "
+                    f"{target_hz:g} Hz > {nyquist:g} Hz)"
+                )
+                continue
 
-        if np.any(mask_1x):
-            res["F23"] = float(np.max(a_sub[mask_1x]))
-            res["F23_STATUS"] = "VALID"
-        else:
-            res["F23"] = None
-            res["F23_STATUS"] = f"NOT_COMPUTABLE (Không có bin trong dải 1X {f1x:.1f}Hz)"
-
-        if np.any(mask_2x):
-            res["F24"] = float(np.max(a_sub[mask_2x]))
-            res["F24_STATUS"] = "VALID"
-        else:
-            res["F24"] = None
-            res["F24_STATUS"] = f"NOT_COMPUTABLE (Không có bin trong dải 2X {f2x:.1f}Hz)"
+            mask = (f_sub >= target_hz - delta) & (f_sub <= target_hz + delta)
+            if np.any(mask):
+                res[fid] = float(np.max(a_sub[mask]))
+                res[f"{fid}_STATUS"] = "VALID"
+            else:
+                res[fid] = None
+                res[f"{fid}_STATUS"] = (
+                    f"NOT_COMPUTABLE (Không có bin trong dải {harmonic} {target_hz:.1f}Hz)"
+                )
 
     return res

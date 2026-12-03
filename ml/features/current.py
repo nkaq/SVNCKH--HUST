@@ -15,8 +15,21 @@ Mục đích: Tính toán 10 đặc trưng dòng điện (F25 - F34) từ cảm 
 """
 
 import numpy as np
+from scipy.signal import periodogram
 
-from .vibration_spectral import _resolve_band
+from .vibration_spectral import _one_sided_amplitude, _resolve_band
+
+
+def _finite_positive_float(value):
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    try:
+        numeric_value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if np.isfinite(numeric_value) and numeric_value > 0:
+        return numeric_value
+    return None
 
 
 def _check_valid_current(current, min_len=64):
@@ -49,6 +62,10 @@ def extract_current_features(current, fs=None, rpm=None, harmonic_tol_hz=None, c
             res[fid] = None
             res[f"{fid}_STATUS"] = data
         return res
+
+    fs_value = _finite_positive_float(fs)
+    rpm_value = _finite_positive_float(rpm)
+    harmonic_tol_value = _finite_positive_float(harmonic_tol_hz)
 
     mean_i = float(np.mean(data))
     total_rms = float(np.sqrt(np.mean(data**2)))
@@ -101,21 +118,23 @@ def extract_current_features(current, fs=None, rpm=None, harmonic_tol_hz=None, c
         res["F32"] = None
         res["F32_STATUS"] = "NOT_COMPUTABLE (Độ gợn dòng quá nhỏ <= 1e-4)"
 
-    # F33: search the explicitly configured closed band, excluding DC.
+    # F33: maximize the one-sided AC current PSD in the configured band.
     res["F33"] = None
-    if fs is None or not np.isfinite(fs) or fs <= 0 or len(data) < 128:
+    if fs_value is None or len(data) < 128:
         res["F33_STATUS"] = "NOT_COMPUTABLE (INVALID_FS_OR_INSUFFICIENT_SAMPLES)"
     elif current_search_band_hz is None:
         res["F33_STATUS"] = "NOT_COMPUTABLE (MISSING_CURRENT_SEARCH_BAND)"
     else:
-        lo, hi, _, error = _resolve_band(current_search_band_hz, fs / 2)
+        lo, hi, _, error = _resolve_band(current_search_band_hz, fs_value / 2)
         if error is None:
-            freqs = np.fft.rfftfreq(len(ripple), d=1.0 / fs)
-            bins = np.flatnonzero((freqs > 0) & (freqs >= lo) & (freqs <= hi))
-            if bins.size:
-                magnitudes = np.abs(np.fft.rfft(ripple * np.hanning(len(ripple))))[bins]
-                if np.all(np.isfinite(magnitudes)) and np.any(magnitudes > 0):
-                    res["F33"] = float(freqs[bins[np.argmax(magnitudes)]])
+            freqs, psd = periodogram(
+                ripple, fs=fs_value, window=np.hanning(len(ripple)), detrend=False, scaling="density"
+            )
+            in_band = (freqs > 0) & (freqs >= lo) & (freqs <= hi)
+            band_psd = psd[in_band]
+            if band_psd.size:
+                if np.all(np.isfinite(band_psd)) and np.any(band_psd > 0):
+                    res["F33"] = float(freqs[in_band][np.argmax(band_psd)])
                     res["F33_STATUS"] = "VALID"
                 else:
                     error = "NOT_COMPUTABLE (INVALID_OR_ZERO_RIPPLE_SPECTRUM)"
@@ -125,21 +144,29 @@ def extract_current_features(current, fs=None, rpm=None, harmonic_tol_hz=None, c
             res["F33_STATUS"] = error
 
     # F34: Ripple 1X Rotational Amplitude (cần RPM, fs và harmonic_tol_hz)
-    if rpm is None or rpm <= 0 or fs is None or not np.isfinite(fs) or fs <= 0 or len(data) < 128:
+    if rpm_value is None or fs_value is None or len(data) < 128:
         res["F34"] = None
-        res["F34_STATUS"] = "NOT_COMPUTABLE (Thiếu RPM hoặc fs)"
-    elif harmonic_tol_hz is None or harmonic_tol_hz <= 0:
+        res["F34_STATUS"] = "NOT_COMPUTABLE (RPM và fs phải hữu hạn, dương; cần tối thiểu 128 mẫu)"
+    elif harmonic_tol_value is None:
         res["F34"] = None
-        res["F34_STATUS"] = "NOT_COMPUTABLE (Thiếu tham số cấu hình harmonic_tol_hz)"
+        res["F34_STATUS"] = "NOT_COMPUTABLE (harmonic_tol_hz phải hữu hạn và dương)"
     else:
-        f1x = rpm / 60.0
+        f1x = rpm_value / 60.0
+        nyquist = fs_value / 2.0
+        if f1x > nyquist:
+            res["F34"] = None
+            res["F34_STATUS"] = (
+                f"NOT_COMPUTABLE (1X_TARGET_ABOVE_NYQUIST: {f1x:g} Hz > {nyquist:g} Hz)"
+            )
+            return res
+
         N = len(ripple)
         w = np.hanning(N)
         sum_w = np.sum(w)
-        fft_rip = (2.0 * np.abs(np.fft.rfft(ripple * w))) / sum_w
-        freqs = np.fft.rfftfreq(N, d=1.0 / fs)
-        delta = float(harmonic_tol_hz)
-        mask_1x = (freqs >= f1x - delta) & (freqs <= f1x + delta)
+        fft_rip = _one_sided_amplitude(np.fft.rfft(ripple * w), sum_w, N)
+        freqs = np.fft.rfftfreq(N, d=1.0 / fs_value)
+        delta = harmonic_tol_value
+        mask_1x = (freqs > 0) & (freqs >= f1x - delta) & (freqs <= f1x + delta)
         if np.any(mask_1x):
             res["F34"] = float(np.max(fft_rip[mask_1x]))
             res["F34_STATUS"] = "VALID"

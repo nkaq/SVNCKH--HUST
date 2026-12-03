@@ -2,10 +2,8 @@
 **Chức năng**: Pipeline trích xuất 50 Features, Lớp lọc chất lượng QC, Chống rò rỉ dữ liệu (Leakage-Safe) & Healthy Baseline.
 **Trạng thái**: V0.2-PROPOSED (PC_REFERENCE_DRAFT / AWAITING_CROSS_TEAM_REVIEW)
 
-> Toàn bộ workspace là **đề xuất (PROPOSED)**, chưa được MS2/EE2/ME1 phê duyệt. Các tham số chưa được duyệt
-> (D05 bands, D08 sync tolerance, D09 TTL, `spectral_search_band_hz`, `current_search_band_hz`, `min_coverage`, `pulses_per_revolution`,
-> `harmonic_tol_hz`) đều là **PENDING**: thư viện không có giá trị mặc định cho chúng, thiếu cấu hình sẽ trả
-> `NOT_COMPUTABLE`. Chưa claim G05/G06/G07 PASS trước review và evidence thực.
+> Workspace ở trạng thái **PROPOSED**, chờ review liên nhóm. `sync_tolerance_us` đang **PENDING** theo D05 và hợp đồng timebase chung. `ttl_sec` đang **PENDING** theo hợp đồng chung, chưa được gán Decision ID chính thức. `bands_config`, `spectral_search_band_hz` và `current_search_band_hz` đang chờ MS2 + IT2 + EE2/ME1 review.
+> `min_coverage`, `pulses_per_revolution` và `harmonic_tol_hz` cũng đang **PENDING**. Các tham số này cần được cấu hình tường minh. G05/G06/G07 cần review và bằng chứng từ dữ liệu thực.
 
 ---
 
@@ -61,10 +59,10 @@ Git bỏ qua CSV do script tạo, cache Python và cache pytest.
 
 ## 4. Cấu hình và phạm vi đánh giá
 
-- F33 dùng `config["current_search_band_hz"] = (f_lo, f_hi)`. Dải đóng, loại DC và giới hạn ở Nyquist. Cận trên `None` chọn Nyquist. Dải cho hệ đo thực tế đang chờ review.
+- F33 chọn tần số có PSD dòng AC một phía lớn nhất trong `config["current_search_band_hz"] = (f_lo, f_hi)`. Dải đóng, loại DC và giới hạn ở Nyquist. Cận trên `None` chọn Nyquist. Dải cho hệ đo thực tế đang chờ review.
 - Split mặc định gom theo `recording_id`. Ví dụ, `leakage_safe_split(manifest, group_by=("motor_id", "setup_id", "session_id"))` còn giữ mọi bản ghi chia sẻ bất kỳ ID đã chọn trong cùng một tập. Manifest cần ID chuỗi hoặc số nguyên có phạm vi toàn cục trong từng trường. Tỷ lệ áp dụng theo số nhóm liên kết, nên số window có thể lệch tỷ lệ và tập nhỏ có thể rỗng. Chia tập trước khi tạo sliding windows.
 - Healthy baseline là prototype theo RPM. Gọi `HealthyBaselineModel(rpm_bin_width=...)` và `score_anomaly(..., threshold_z=...)` với tham số tường minh. Fit trên mẫu khỏe thuộc tập train. Mỗi feature trong từng RPM bin cần ít nhất hai quan sát hợp lệ và độ lệch chuẩn dương. Kết quả `NO_SCORABLE_FEATURES` biểu thị thiếu feature có thể chấm điểm.
 
 ## 5. Handoff và giới hạn
 
-Bản nộp giữ nguyên thuật toán và test từ ZIP; chỉ tổ chức path, tài liệu chạy và nơi lưu CSV demo. `pyproject.toml` của workspace độc lập không được đưa vào root repository; chạy pytest bằng path tường minh. Các mã Decision ID trong tài liệu/demo cần đối chiếu lại với kế hoạch chính thức trước merge; không xem các tham số demo là đã phê duyệt. F33 hiện tìm cực đại biên độ FFT Hann; cần MS2 xác nhận định nghĩa với Feature Contract.
+Bản cập nhật giữ thuật toán và test từ ZIP mới, đồng thời giữ cấu trúc repository và nơi lưu CSV demo. `pyproject.toml` của workspace độc lập không được đưa vào root repository; chạy pytest bằng path tường minh. Các Decision ID được đối chiếu với Week04; không xem các tham số demo là đã phê duyệt. F33 dùng PSD một phía; Feature Contract vẫn cần MS2 xác nhận.

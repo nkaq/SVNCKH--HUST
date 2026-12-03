@@ -5,7 +5,9 @@
 **Trạng thái**: PC_REFERENCE_DRAFT / AWAITING_MS2_EE2_ME1_REVIEW
 **Ngày cập nhật**: 2026-11-23
 **Ghi chú quản trị (Governance)**:
-Các tham số độ phân giải phổ, dải tần số PSD bands (D05), ngưỡng đồng bộ sync tolerance (D08), thời gian sống TTL (D09), **dải tìm kiếm phổ `spectral_search_band_hz` cho F16/F17**, **`current_search_band_hz` cho F33** và **ngưỡng `min_coverage` cho window có mất mẫu** đang ở trạng thái **PENDING / PROPOSED**, chờ phê duyệt chính thức liên nhóm (MS2 + IT2 + EE2/ME1) trong Workshop Week 04. Chưa có mã D cho các tham số mới; chưa claim G05/G06/G07 PASS trước review và evidence thực.
+Theo Week 04, **D05** bao gồm fs/ODR, filter, window, dung sai đồng bộ thời gian và quantization. **D08** bao gồm tập con feature chạy trên edge và quy trình kiểm chứng 50 feature/mô hình. **D09** bao gồm chuyển đổi contract, Project Update và ACK.
+
+`sync_tolerance_us` đang **PENDING** theo D05 và hợp đồng timebase chung. `ttl_sec` đang **PENDING** theo hợp đồng chung, chưa được gán Decision ID chính thức. Các dải phổ `bands_config`, `spectral_search_band_hz` và `current_search_band_hz` đang chờ MS2 + IT2 + EE2/ME1 review. `min_coverage` vẫn đang **PENDING**. G05/G06/G07 cần review và bằng chứng từ dữ liệu thực.
 
 ---
 
@@ -71,14 +73,16 @@ Các feature vector F04/F08/F12 và phổ F16–F24 yêu cầu ba trục cùng �
 | ID | Tên Feature Đề Xuất | Sensor | Input Unit | Output Unit | Công thức toán học | Điều kiện NOT_COMPUTABLE | PC Status |
 |:---|:---|:---|:---|:---|:---|:---|:---|
 | **F16** | Dominant Vibration Frequency | ADXL345 | $\text{m/s}^2$ | Hz | $\arg\max_{f \in [f_{lo}, f_{hi}],\, f > 0} P_{\text{sum}}(f)$ trên tổng PSD, $[f_{lo}, f_{hi}]$ = `spectral_search_band_hz` | Thiếu $f_s$, Len < 128, **thiếu `spectral_search_band_hz` (MISSING_SPECTRAL_SEARCH_BAND)**, dải không có bin (UNRESOLVED_BAND) | IMPLEMENTED (config PENDING) |
-| **F17** | Dominant Peak Amplitude | ADXL345 | $\text{m/s}^2$ | $\text{m/s}^2$ | $2 \cdot \|X(f_{\text{dom}})\| / \sum w$ (Bù Coherent Gain), $f_{\text{dom}}$ = F16 | Như F16 | IMPLEMENTED (config PENDING) |
+| **F17** | Dominant Peak Amplitude | ADXL345 | $\text{m/s}^2$ | $\text{m/s}^2$ | $A_k = c_k \cdot \|X_k\| / \sum w$ tại $f_k = f_{\text{dom}}$ = F16 (bù Coherent Gain) | Như F16 | IMPLEMENTED (config PENDING) |
 | **F18** | Spectral Centroid | ADXL345 | $\text{m/s}^2$ | Hz | $\frac{\sum f_k P_k}{\sum P_k}$ | Tổng mật độ phổ $\le 0$ | IMPLEMENTED |
 | **F19** | Normalized Spectral Entropy | ADXL345 | $\text{m/s}^2$ | Vô thứ nguyên | $-\sum p_k \ln(p_k) / \ln(K)$ với $p_k = P_k / \sum P$ | Tổng phổ $\le 0$ | IMPLEMENTED |
-| **F20** | Low-band Energy (PSD × Δf) | ADXL345 | $\text{m/s}^2$ | $(\text{m/s}^2)^2$ | $\sum_{f \in \text{band}_{\text{low}}} P(f) \Delta f$ (Bù one-sided factor 2.0; $P$ có đơn vị $(\text{m/s}^2)^2/\text{Hz}$, nhân $\Delta f$ [Hz] $\Rightarrow (\text{m/s}^2)^2$) | Thiếu $f_s$, thiếu config band, **band sai cấu hình / vượt Nyquist / không có bin FFT** (không trả 0.0) | IMPLEMENTED |
-| **F21** | Mid-band Energy (PSD × Δf) | ADXL345 | $\text{m/s}^2$ | $(\text{m/s}^2)^2$ | $\sum_{f \in \text{band}_{\text{mid}}} P(f) \Delta f$ (Bù one-sided factor 2.0; $P$ có đơn vị $(\text{m/s}^2)^2/\text{Hz}$, nhân $\Delta f$ [Hz] $\Rightarrow (\text{m/s}^2)^2$) | Thiếu $f_s$, thiếu config band, **band sai cấu hình / vượt Nyquist / không có bin FFT** (không trả 0.0) | IMPLEMENTED |
-| **F22** | High-band Energy (PSD × Δf) | ADXL345 | $\text{m/s}^2$ | $(\text{m/s}^2)^2$ | $\sum_{f \in \text{band}_{\text{high}}} P(f) \Delta f$ (Bù one-sided factor 2.0; $P$ có đơn vị $(\text{m/s}^2)^2/\text{Hz}$, nhân $\Delta f$ [Hz] $\Rightarrow (\text{m/s}^2)^2$) | Thiếu $f_s$, thiếu config band, **band sai cấu hình / vượt Nyquist / không có bin FFT** (không trả 0.0) | IMPLEMENTED |
-| **F23** | 1X Rotational Harmonic Amp | ADXL345 | $\text{m/s}^2$ | $\text{m/s}^2$ | $\max_{f \in [f_r \pm \delta]} \|A(f)\|$ với $f_r = \text{RPM}/60$ | Thiếu RPM, thiếu $\delta$ config | IMPLEMENTED |
-| **F24** | 2X Rotational Harmonic Amp | ADXL345 | $\text{m/s}^2$ | $\text{m/s}^2$ | $\max_{f \in [2f_r \pm \delta]} \|A(f)\|$ | Thiếu RPM, thiếu $\delta$ config | IMPLEMENTED |
+| **F20** | Low-band Energy (PSD × Δf) | ADXL345 | $\text{m/s}^2$ | $(\text{m/s}^2)^2$ | $\sum_{f \in \text{band}_{\text{low}}} P(f) \Delta f$ (PSD một phía chỉ nhân đôi bin AC có bin đối xứng; $P$ có đơn vị $(\text{m/s}^2)^2/\text{Hz}$, nhân $\Delta f$ [Hz] $\Rightarrow (\text{m/s}^2)^2$) | Thiếu $f_s$, thiếu config band, **band sai cấu hình / vượt Nyquist / không có bin FFT** (không trả 0.0) | IMPLEMENTED |
+| **F21** | Mid-band Energy (PSD × Δf) | ADXL345 | $\text{m/s}^2$ | $(\text{m/s}^2)^2$ | $\sum_{f \in \text{band}_{\text{mid}}} P(f) \Delta f$ (PSD một phía chỉ nhân đôi bin AC có bin đối xứng; $P$ có đơn vị $(\text{m/s}^2)^2/\text{Hz}$, nhân $\Delta f$ [Hz] $\Rightarrow (\text{m/s}^2)^2$) | Thiếu $f_s$, thiếu config band, **band sai cấu hình / vượt Nyquist / không có bin FFT** (không trả 0.0) | IMPLEMENTED |
+| **F22** | High-band Energy (PSD × Δf) | ADXL345 | $\text{m/s}^2$ | $(\text{m/s}^2)^2$ | $\sum_{f \in \text{band}_{\text{high}}} P(f) \Delta f$ (PSD một phía chỉ nhân đôi bin AC có bin đối xứng; $P$ có đơn vị $(\text{m/s}^2)^2/\text{Hz}$, nhân $\Delta f$ [Hz] $\Rightarrow (\text{m/s}^2)^2$) | Thiếu $f_s$, thiếu config band, **band sai cấu hình / vượt Nyquist / không có bin FFT** (không trả 0.0) | IMPLEMENTED |
+| **F23** | 1X Rotational Harmonic Amp | ADXL345 | $\text{m/s}^2$ | $\text{m/s}^2$ | $\max_{f_k \in [f_r \pm \delta]} A_k$ với $f_r = \text{RPM}/60$ | RPM và $\delta$ phải hữu hạn, dương; target 1X vượt Nyquist hoặc dải dung sai không có bin | IMPLEMENTED |
+| **F24** | 2X Rotational Harmonic Amp | ADXL345 | $\text{m/s}^2$ | $\text{m/s}^2$ | $\max_{f_k \in [2f_r \pm \delta]} A_k$ | RPM và $\delta$ phải hữu hạn, dương; target 2X vượt Nyquist hoặc dải dung sai không có bin | IMPLEMENTED |
+
+Với F17, F23, F24 và F34, $A_k = c_k \|X_k\| / \sum w$ là biên độ một phía đã bù coherent gain; $c_k=1$ tại DC và tại Nyquist khi $N$ chẵn, còn lại $c_k=2$. Vì vậy, khi $N$ lẻ không có bin Nyquist và mọi bin AC đều được nhân đôi. PSD một phía giữ nguyên cách chuẩn hóa công suất: chỉ nhân đôi các bin AC có bin tần số âm đối xứng (không nhân đôi DC hoặc Nyquist chẵn).
 
 ---
 
@@ -94,8 +98,8 @@ Các feature vector F04/F08/F12 và phổ F16–F24 yêu cầu ba trục cùng �
 | **F30** | Current Crest Factor | ACS724 | A | Vô thứ nguyên | $I_{\text{peak}} / I_{\text{total\_rms}}$ | $I_{\text{total\_rms}} \le 10^{-4}$ | IMPLEMENTED |
 | **F31** | Ripple Skewness | ACS724 | A | Vô thứ nguyên | $\frac{1}{N}\sum (I_i - \bar{I})^3 / \sigma_{\text{rip}}^3$ | $\sigma_{\text{rip}} \le 10^{-4}$ | IMPLEMENTED |
 | **F32** | Ripple Kurtosis | ACS724 | A | Vô thứ nguyên | $\frac{1}{N}\sum (I_i - \bar{I})^4 / \sigma_{\text{rip}}^4$ | $\sigma_{\text{rip}} \le 10^{-4}$ | IMPLEMENTED |
-| **F33** | Dominant Ripple Frequency | ACS724 | A | Hz | Bin có biên độ FFT Hann lớn nhất trong dải đóng `current_search_band_hz`, với $f > 0$ | Thiếu $f_s$, Len < 128, thiếu cấu hình, dải sai/vượt Nyquist/không chứa bin AC hoặc phổ trong dải bằng 0 | IMPLEMENTED (config PENDING) |
-| **F34** | Ripple 1X Rotational Amp | ACS724 | A | A | $\max_{f \in [f_r \pm \delta]} \|I_{\text{rip}}(f)\|$ | Thiếu RPM, thiếu $\delta$ config | IMPLEMENTED |
+| **F33** | Dominant Ripple Frequency | ACS724 | A | Hz | $\arg\max_{f \in [f_{lo}, f_{hi}],\, f > 0} \mathrm{PSD}_{i_{ac}}(f)$, PSD một phía (A²/Hz) từ RFFT với cửa sổ Hann và dải `current_search_band_hz` | Thiếu $f_s$, Len < 128, thiếu cấu hình, dải sai/vượt Nyquist/không chứa bin AC hoặc phổ trong dải bằng 0 | IMPLEMENTED (config PENDING) |
+| **F34** | Ripple 1X Rotational Amp | ACS724 | A | A | $\max_{f_k \in [f_r \pm \delta]} A_k$ trên FFT ripple đã khử DC, với $f_r = \text{RPM}/60$ | RPM, $f_s$ và $\delta$ phải hữu hạn, dương; target 1X vượt Nyquist hoặc dải dung sai không có bin | IMPLEMENTED |
 
 ---
 
@@ -103,12 +107,12 @@ Các feature vector F04/F08/F12 và phổ F16–F24 yêu cầu ba trục cùng �
 
 | ID | Tên Feature Đề Xuất | Sensor | Input Unit | Output Unit | Công thức toán học | Điều kiện NOT_COMPUTABLE | PC Status |
 |:---|:---|:---|:---|:---|:---|:---|:---|
-| **F35** | Time-weighted Mean RPM | Hall | Pulses | RPM | $\frac{\sum \text{RPM}_i \cdot \Delta t_i}{\sum \Delta t_i}$ | Thiếu config `pulses_per_rev`, số xung < 2 | IMPLEMENTED |
-| **F36** | Time-weighted Median RPM | Hall | Pulses | RPM | Median có trọng số $\Delta t_i$: giá trị $\text{RPM}_i$ nhỏ nhất sao cho $\sum \Delta t_j [\text{RPM}_j \le \text{RPM}_i] \ge 50\%\sum \Delta t$ (đúng 50% $\Rightarrow$ trung bình với giá trị kế tiếp). **Không** phải median theo số xung | Thiếu config `pulses_per_rev`, số xung < 2 | IMPLEMENTED |
-| **F37** | Population Std of RPM | Hall | Pulses | RPM | $\sqrt{\frac{\sum (\text{RPM}_i - \bar{\text{RPM}})^2 \cdot \Delta t_i}{\sum \Delta t_i}}$ | Số xung < 3 (Bắt buộc theo Registry) | IMPLEMENTED |
-| **F38** | Min RPM | Hall | Pulses | RPM | $\min(\text{RPM}_i)$ | Số xung < 2 | IMPLEMENTED |
-| **F39** | Max RPM | Hall | Pulses | RPM | $\max(\text{RPM}_i)$ | Số xung < 2 | IMPLEMENTED |
-| **F40** | Coefficient of Variation | Hall | Vô thứ nguyên | Vô thứ nguyên | $\text{Std}_{\text{RPM}} / \text{Mean}_{\text{RPM}}$ | $\text{Mean} \le 10^{-3}$, số xung < 3 | IMPLEMENTED |
+| **F35** | Time-weighted Mean RPM | Hall | Pulses | RPM | $\frac{\sum \text{RPM}_i \cdot \Delta t_i}{\sum \Delta t_i}$ | `pulses_per_rev` không phải số nguyên dương hữu hạn; timestamp không một chiều/không chuyển được sang số/không hữu hạn/không tăng nghiêm ngặt; hoặc số xung < 2 | IMPLEMENTED |
+| **F36** | Time-weighted Median RPM | Hall | Pulses | RPM | Median có trọng số $\Delta t_i$: giá trị $\text{RPM}_i$ nhỏ nhất sao cho $\sum \Delta t_j [\text{RPM}_j \le \text{RPM}_i] \ge 50\%\sum \Delta t$ (đúng 50% $\Rightarrow$ trung bình với giá trị kế tiếp). **Không** phải median theo số xung | Như F35 | IMPLEMENTED |
+| **F37** | Population Std of RPM | Hall | Pulses | RPM | $\sqrt{\frac{\sum (\text{RPM}_i - \bar{\text{RPM}})^2 \cdot \Delta t_i}{\sum \Delta t_i}}$ | Như F35; số xung < 3 (Bắt buộc theo Registry) | IMPLEMENTED |
+| **F38** | Min RPM | Hall | Pulses | RPM | $\min(\text{RPM}_i)$ | Như F35 | IMPLEMENTED |
+| **F39** | Max RPM | Hall | Pulses | RPM | $\max(\text{RPM}_i)$ | Như F35 | IMPLEMENTED |
+| **F40** | Coefficient of Variation | Hall | Vô thứ nguyên | Vô thứ nguyên | $\text{Std}_{\text{RPM}} / \text{Mean}_{\text{RPM}}$ | Như F35; $\text{Mean} \le 10^{-3}$ hoặc số xung < 3 | IMPLEMENTED |
 
 ---
 
@@ -173,5 +177,7 @@ Triển khai: `ml/preprocessing/qc.py::evaluate_timebase_qc()` (và `TelemetryPa
 | 3 | Chính sách `min_coverage` và xử lý gap cho feature phổ | MS2 / IT2 / EE2 | PENDING |
 | 4 | Alignment/resampling khi `fs_vib ≠ fs_cur`; trục/vector rung dùng cho F50 | MS2 / IT2 | PENDING |
 | 5 | Schema/adapter `SamplePacket` EE2 → IT2 (production) | EE2 / IT2 | PENDING |
-| 6 | D05 (bands), D08 (sync tolerance), D09 (TTL) | MS2 + IT2 + EE2/ME1 | PENDING |
+| 6 | `sync_tolerance_us` theo D05 và hợp đồng timebase chung | MS2 + IT2 + EE2/ME1 | PENDING |
 | 7 | `current_search_band_hz` cho F33, dải đóng trong [0, Nyquist], cận trên `None` biểu thị Nyquist | MS2 / EE2 / ME1 | PENDING — cấu hình demo dùng dữ liệu mô phỏng |
+| 8 | `ttl_sec` theo hợp đồng chung, chưa có Decision ID chính thức | MS2 + IT2 + EE2/ME1 | PENDING |
+| 9 | `bands_config` cho các dải PSD F20–F22 | MS2 + IT2 + EE2/ME1 | PENDING |

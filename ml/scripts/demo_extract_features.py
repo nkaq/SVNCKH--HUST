@@ -75,9 +75,9 @@ def run_demo(csv_file_path):
 
     config = {
         "pulses_per_revolution": 1,                      # DEMO-ONLY
-        "ttl_sec": 3.0,                                  # DEMO-ONLY (D09 PENDING)
-        "sync_tolerance_us": 1000.0,                     # DEMO-ONLY (D08 PENDING)
-        "bands_config": {"low": (0, 100), "mid": (100, 300), "high": (300, None)},  # DEMO-ONLY (D05 PENDING)
+        "ttl_sec": 3.0,                                  # DEMO-ONLY (shared contract PENDING, no Decision ID assigned)
+        "sync_tolerance_us": 1000.0,                     # DEMO-ONLY (D05 / shared timebase PENDING)
+        "bands_config": {"low": (0, 100), "mid": (100, 300), "high": (300, None)},  # DEMO-ONLY (spectral bands pending cross-team review)
         "harmonic_tol_hz": 2.0,                          # DEMO-ONLY
         "current_search_band_hz": (5.0, 100.0),           # DEMO-ONLY
         "spectral_search_band_hz": (5.0, 450.0),         # DEMO-ONLY (PENDING MS2/ME1)
