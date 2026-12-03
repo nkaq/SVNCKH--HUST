@@ -18,6 +18,7 @@ Chính sách QC timebase (V0.2-PROPOSED):
 """
 
 import numpy as np
+from numbers import Real
 
 # Các mã trạng thái QC chuẩn
 QC_VALID = "VALID"
@@ -48,7 +49,28 @@ UINT32_MAX = UINT32_MODULO - 1
 UINT64_MAX = (1 << 64) - 1
 
 
+def _as_sequence(values, field_name):
+    if not isinstance(values, (list, tuple, range, np.ndarray)):
+        return None, f"INVALID_{field_name}_CONTAINER"
+    if isinstance(values, np.ndarray) and values.ndim != 1:
+        return None, f"INVALID_{field_name}_SHAPE"
+    return values, None
+
+
+def _finite_config_value(value):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (Real, np.integer, np.floating)):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return numeric if np.isfinite(numeric) else None
+
+
 def _validate_unsigned_sequence(values, max_value, field_name):
+    values, container_error = _as_sequence(values, field_name)
+    if container_error is not None:
+        return None, container_error
     integers = []
     for position, value in enumerate(values):
         if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
@@ -63,21 +85,84 @@ def _validate_unsigned_sequence(values, max_value, field_name):
     return integers, None
 
 
+def _validate_session_id(session_id, expected_length):
+    if isinstance(session_id, str):
+        return bool(session_id.strip())
+    if isinstance(session_id, (int, np.integer)) and not isinstance(session_id, (bool, np.bool_)):
+        return True
+    if not isinstance(session_id, (list, tuple, np.ndarray)):
+        return False
+    if isinstance(session_id, np.ndarray) and session_id.ndim != 1:
+        return False
+    for value in session_id:
+        if isinstance(value, str):
+            if not value.strip():
+                return False
+        elif not isinstance(value, (int, np.integer)) or isinstance(value, (bool, np.bool_)):
+            return False
+    return len(session_id) == expected_length
+
+
+def _coerce_signal_vector(signal):
+    if signal is None or isinstance(signal, (str, bytes, dict)):
+        return None, "INVALID_SIGNAL_TYPE"
+    if isinstance(signal, np.ndarray):
+        if signal.ndim != 1 or signal.dtype.kind in "bcSUV":
+            return None, "INVALID_SIGNAL_SHAPE" if signal.ndim != 1 else "INVALID_SIGNAL_TYPE"
+        elements = signal
+    else:
+        try:
+            elements = list(signal)
+        except (TypeError, ValueError, OverflowError):
+            return None, "INVALID_SIGNAL_TYPE"
+        if any(
+            isinstance(value, (bool, np.bool_))
+            or not isinstance(value, (Real, np.integer, np.floating))
+            for value in elements
+        ):
+            return None, "INVALID_SIGNAL_TYPE"
+    try:
+        raw = np.asarray(elements)
+    except (TypeError, ValueError, OverflowError):
+        return None, "INVALID_SIGNAL_TYPE"
+    if raw.ndim != 1:
+        return None, "INVALID_SIGNAL_SHAPE"
+    if raw.dtype.kind in "bcSUV":
+        return None, "INVALID_SIGNAL_TYPE"
+    if raw.dtype.kind == "O" and any(
+        isinstance(value, (bool, np.bool_)) or not isinstance(value, (Real, np.integer, np.floating))
+        for value in elements
+    ):
+        return None, "INVALID_SIGNAL_TYPE"
+    try:
+        return np.asarray(raw, dtype=float), None
+    except (TypeError, ValueError, OverflowError):
+        return None, "INVALID_SIGNAL_TYPE"
+
+
 def check_signal_qc(signal, min_samples=64, clipping_limit=None, stale_threshold=1e-6):
     """Kiểm tra chất lượng tín hiệu cảm biến vật lý."""
-    if signal is None:
+    if isinstance(min_samples, (bool, np.bool_)) or not isinstance(min_samples, (int, np.integer)) or min_samples < 0:
+        raise ValueError("min_samples phải là số nguyên không âm")
+    if clipping_limit is not None:
+        clipping_limit = _finite_config_value(clipping_limit)
+        if clipping_limit is None or clipping_limit <= 0:
+            raise ValueError("clipping_limit phải là số hữu hạn dương hoặc None")
+    stale_threshold = _finite_config_value(stale_threshold)
+    if stale_threshold is None or stale_threshold < 0:
+        raise ValueError("stale_threshold phải là số hữu hạn không âm")
+
+    data, error = _coerce_signal_vector(signal)
+    if error is not None:
+        if signal is None:
+            return False, QC_FAILED_EMPTY, None
+        return False, f"QC_FAILED_INVALID_SIGNAL ({error})", None
+
+    if data.size == 0:
         return False, QC_FAILED_EMPTY, None
 
-    try:
-        data = np.asarray(signal, dtype=float)
-    except Exception:
-        return False, QC_FAILED_EMPTY, None
-
-    if len(data) == 0:
-        return False, QC_FAILED_EMPTY, None
-
-    if len(data) < min_samples:
-        return False, f"{QC_INSUFFICIENT_LEN} (Có {len(data)}, cần >= {min_samples})", None
+    if data.size < min_samples:
+        return False, f"{QC_INSUFFICIENT_LEN} (Có {data.size}, cần >= {min_samples})", None
 
     if np.any(np.isnan(data)):
         return False, QC_FAILED_NAN, None
@@ -85,16 +170,21 @@ def check_signal_qc(signal, min_samples=64, clipping_limit=None, stale_threshold
     if np.any(np.isinf(data)):
         return False, QC_FAILED_INF, None
 
-    # Kiểm tra flatline (cảm biến treo)
-    std_val = float(np.std(data))
-    if std_val < stale_threshold:
-        return False, f"{QC_STALE_SIGNAL} (std={std_val:.2e} < {stale_threshold})", None
+    # Kiểm tra flatline theo ngưỡng legacy mà không bình phương trực tiếp biên độ.
+    scale = float(np.max(np.abs(data)))
+    if scale == 0:
+        return False, f"{QC_STALE_SIGNAL} (std=0 < {stale_threshold})", None
+    normalized = data / scale
+    std_normalized = float(np.std(normalized))
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        stale = std_normalized == 0 or scale <= stale_threshold / std_normalized
+    if stale:
+        return False, f"{QC_STALE_SIGNAL} (std < {stale_threshold})", None
 
     # Kiểm tra clipping nếu có cấu hình
-    if clipping_limit is not None and clipping_limit > 0:
-        max_abs = float(np.max(np.abs(data)))
-        if max_abs >= (clipping_limit * 0.99):
-            return False, f"{QC_CLIPPING} (Biên độ {max_abs:.2f} chạm ngưỡng xén {clipping_limit:.2f})", data
+    if clipping_limit is not None:
+        if scale >= (clipping_limit * 0.99):
+            return False, f"{QC_CLIPPING} (Biên độ {scale:.2f} chạm ngưỡng xén {clipping_limit:.2f})", data
 
     return True, QC_VALID, data
 
@@ -115,8 +205,16 @@ def evaluate_timebase_qc(sample_indices, timestamps_us, session_id=None,
                   None = chưa có chính sách -> mọi gap đều làm window không hợp lệ.
                   (Giá trị cụ thể là PENDING, không có default.)
     """
-    if min_coverage is not None and not (0.0 < float(min_coverage) <= 1.0):
-        raise ValueError("min_coverage phải nằm trong (0, 1] hoặc None")
+    if min_coverage is not None:
+        min_coverage = _finite_config_value(min_coverage)
+        if min_coverage is None or not 0.0 < min_coverage <= 1.0:
+            raise ValueError("min_coverage phải nằm trong (0, 1] hoặc None")
+    if (
+        isinstance(rollover_modulo, (bool, np.bool_))
+        or not isinstance(rollover_modulo, (int, np.integer))
+        or not 2 <= rollover_modulo <= UINT32_MODULO
+    ):
+        raise ValueError("rollover_modulo phải là số nguyên trong [2, 2^32]")
 
     def _result(status, is_valid, events, missing=0, coverage=None, contiguous=False, session_changed=False):
         return {
@@ -132,18 +230,37 @@ def evaluate_timebase_qc(sample_indices, timestamps_us, session_id=None,
     if sample_indices is None or timestamps_us is None:
         return _result(QC_MISSING_TIMEBASE_DATA, False, [QC_MISSING_TIMEBASE_DATA])
 
-    if len(sample_indices) != len(timestamps_us):
-        return _result(QC_FAILED_LENGTH_MISMATCH, False, [QC_FAILED_LENGTH_MISMATCH])
-
-    N = len(sample_indices)
+    sample_indices, index_container_error = _as_sequence(sample_indices, "SAMPLE_INDEX")
+    timestamps_us, timestamp_container_error = _as_sequence(timestamps_us, "TIMESTAMP")
+    if index_container_error is not None:
+        return _result(QC_FAILED_TIMEBASE, False, [index_container_error])
+    if timestamp_container_error is not None:
+        return _result(QC_FAILED_TIMEBASE, False, [timestamp_container_error])
     idx, index_error = _validate_unsigned_sequence(sample_indices, UINT32_MAX, "SAMPLE_INDEX")
     if index_error is not None:
         return _result(QC_FAILED_TIMEBASE, False, [index_error])
     ts, timestamp_error = _validate_unsigned_sequence(timestamps_us, UINT64_MAX, "TIMESTAMP")
     if timestamp_error is not None:
         return _result(QC_FAILED_TIMEBASE, False, [timestamp_error])
+    if len(sample_indices) != len(timestamps_us):
+        return _result(QC_FAILED_LENGTH_MISMATCH, False, [QC_FAILED_LENGTH_MISMATCH])
 
-    if N < 2:
+    N = len(sample_indices)
+    if N == 0:
+        return _result(QC_FAILED_TIMEBASE, False, ["EMPTY_TIMEBASE_WINDOW"], 0, 0.0, False)
+
+    if not _validate_session_id(session_id, N):
+        if session_id is None:
+            return _result(QC_FAILED_MISSING_METADATA, False, [QC_FAILED_MISSING_METADATA])
+        session_is_array = isinstance(session_id, (list, tuple)) or (
+            isinstance(session_id, np.ndarray) and session_id.ndim == 1
+        )
+        if session_is_array and len(session_id) != N:
+            event = f"{QC_FAILED_LENGTH_MISMATCH} (session_id có {len(session_id)} phần tử, cần {N})"
+            return _result(QC_FAILED_LENGTH_MISMATCH, False, [event])
+        return _result(QC_FAILED_MISSING_METADATA, False, ["INVALID_SESSION_ID"])
+
+    if N == 1:
         return _result(QC_VALID, True, [QC_VALID], 0, 1.0, True)
 
     events = []
@@ -151,16 +268,7 @@ def evaluate_timebase_qc(sample_indices, timestamps_us, session_id=None,
     hard_fail = False        # duplicate / backward / reset / session change / thiếu metadata
     session_changed = False
 
-    # Kiểm tra metadata session
-    if session_id is None:
-        events.append(QC_FAILED_MISSING_METADATA)
-        return _result(QC_FAILED_MISSING_METADATA, False, events)
-
-    is_sequence = hasattr(session_id, "__len__") and not isinstance(session_id, (str, bytes))
-    has_session_array = is_sequence and len(session_id) == N
-    if is_sequence and not has_session_array:
-        events.append(f"{QC_FAILED_LENGTH_MISMATCH} (session_id có {len(session_id)} phần tử, cần {N})")
-        return _result(QC_FAILED_LENGTH_MISMATCH, False, events)
+    has_session_array = isinstance(session_id, (list, tuple, np.ndarray))
 
     for i in range(1, N):
         # 0. Kiểm tra thay đổi session / reboot: window không được chạy xuyên ranh giới

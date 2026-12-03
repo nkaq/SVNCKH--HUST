@@ -10,23 +10,17 @@ Mục đích: Tính toán 8 đặc trưng nhiệt độ (F41 - F48) theo PROPOSE
 
 import numpy as np
 
+from ._numeric import finite_vector
+
 
 def _check_thermal_samples(samples, min_len=1, val_range=(-40.0, 200.0)):
     if samples is None:
         return False, "NOT_COMPUTABLE (Dữ liệu nhiệt độ rỗng/None)"
-    try:
-        arr = np.asarray(samples, dtype=float)
-    except Exception:
-        return False, "NOT_COMPUTABLE (Không thể chuyển sang số thực)"
-
-    if arr.ndim != 1:
-        return False, "NOT_COMPUTABLE (INVALID_SIGNAL_SHAPE)"
+    arr = finite_vector(samples)
+    if arr is None:
+        return False, "NOT_COMPUTABLE (INVALID_SIGNAL_OR_NONFINITE_VALUE)"
     if len(arr) < min_len:
         return False, f"NOT_COMPUTABLE (Số mẫu {len(arr)} < {min_len})"
-    if np.any(np.isnan(arr)):
-        return False, "NOT_COMPUTABLE (Dữ liệu chứa NaN)"
-    if np.any(np.isinf(arr)):
-        return False, "NOT_COMPUTABLE (Dữ liệu chứa Inf)"
     if np.any(arr < val_range[0]) or np.any(arr > val_range[1]):
         return False, f"NOT_COMPUTABLE (Nhiệt độ ngoài dải vật lý [{val_range[0]}, {val_range[1]}])"
 
@@ -34,23 +28,32 @@ def _check_thermal_samples(samples, min_len=1, val_range=(-40.0, 200.0)):
 
 
 def _compute_linear_slope_per_minute(y_vals, timestamps_sec):
-    try:
-        t = np.asarray(timestamps_sec, dtype=float)
-    except (TypeError, ValueError, OverflowError):
+    t = finite_vector(timestamps_sec)
+    y = finite_vector(y_vals)
+    if t is None or y is None or t.size < 2:
         return None, "NOT_COMPUTABLE (INVALID_TIMEBASE)"
-    if t.ndim != 1 or t.size < 2 or not np.all(np.isfinite(t)):
-        return None, "NOT_COMPUTABLE (INVALID_TIMEBASE)"
-    if t.size != len(y_vals):
+    if t.size != y.size:
         return None, "NOT_COMPUTABLE (LENGTH_MISMATCH)"
     if np.any(t[1:] <= t[:-1]):
         return None, "NOT_COMPUTABLE (INVALID_TIMEBASE)"
-    y = np.asarray(y_vals, dtype=float)
 
-    # Hồi quy tuyến tính bậc 1: y = a*t + b (slope tính theo giây)
-    p = np.polyfit(t, y, 1)
-    slope_per_sec = float(p[0])
-    # Đổi sang đơn vị chuẩn theo phút: nhân 60.0
-    slope_per_min = float(slope_per_sec * 60.0)
+    # Subtract the origin before regression to avoid conditioning on epoch magnitude.
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        relative_t = t - t[0]
+        time_scale = float(np.max(np.abs(relative_t)))
+        if not np.isfinite(time_scale) or time_scale <= 0:
+            return None, "NOT_COMPUTABLE (INVALID_TIMEBASE)"
+        normalized_t = relative_t / time_scale
+        centered_t = normalized_t - np.mean(normalized_t)
+        centered_y = y - np.mean(y)
+        denominator = float(np.dot(centered_t, centered_t))
+        if not np.isfinite(denominator) or denominator <= 0:
+            return None, "NOT_COMPUTABLE (INVALID_TIMEBASE)"
+        slope_per_min = float(
+            (np.dot(centered_t, centered_y) / denominator) / time_scale * 60.0
+        )
+    if not np.isfinite(slope_per_min):
+        return None, "NOT_COMPUTABLE (NONFINITE_SLOPE)"
     return slope_per_min, "VALID"
 
 

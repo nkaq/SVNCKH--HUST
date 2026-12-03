@@ -14,33 +14,47 @@ Mục đích: Tính toán 15 đặc trưng rung động miền thời gian (F01 
 
 import numpy as np
 
+from ._numeric import centered_normalized, finite_scalar, finite_vector, rescale_finite
+
 
 def _check_valid_signal(signal, min_len=64):
     if signal is None:
         return False, "NOT_COMPUTABLE (Tín hiệu rỗng/None)"
+    if isinstance(signal, (str, bytes, dict)):
+        return False, "NOT_COMPUTABLE (INVALID_SIGNAL_TYPE)"
+    arr = finite_vector(signal)
+    if arr is not None:
+        if len(arr) < min_len:
+            return False, f"NOT_COMPUTABLE (Số mẫu {len(arr)} < {min_len})"
+        return True, arr
     try:
-        arr = np.asarray(signal, dtype=float)
-    except Exception:
+        raw = np.asarray(signal)
+    except (TypeError, ValueError, OverflowError):
         return False, "NOT_COMPUTABLE (Không thể chuyển sang mảng số thực)"
-
-    if arr.ndim != 1:
+    if raw.ndim != 1:
         return False, "NOT_COMPUTABLE (INVALID_SIGNAL_SHAPE)"
-    if len(arr) < min_len:
-        return False, f"NOT_COMPUTABLE (Số mẫu {len(arr)} < {min_len})"
-    if np.any(np.isnan(arr)):
+    if raw.dtype.kind in "bcSUV":
+        return False, "NOT_COMPUTABLE (INVALID_SIGNAL_TYPE)"
+    try:
+        numeric = np.asarray(raw, dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        return False, "NOT_COMPUTABLE (Không thể chuyển sang mảng số thực)"
+    if np.any(np.isnan(numeric)):
         return False, "NOT_COMPUTABLE (Tín hiệu chứa NaN)"
-    if np.any(np.isinf(arr)):
+    if np.any(np.isinf(numeric)):
         return False, "NOT_COMPUTABLE (Tín hiệu chứa Inf)"
-
-    return True, arr
+    return False, "NOT_COMPUTABLE (INVALID_SIGNAL_TYPE_OR_NONFINITE)"
 
 
 def compute_axis_rms(signal):
     ok, data = _check_valid_signal(signal)
     if not ok:
         return None, data
-    x_dyn = data - np.mean(data)
-    val = float(np.sqrt(np.mean(x_dyn**2)))
+    centered, scale, _ = centered_normalized(data)
+    rms_normalized = float(np.sqrt(np.mean(centered**2)))
+    val = rescale_finite(rms_normalized, scale)
+    if val is None:
+        return None, "NOT_COMPUTABLE (RMS không hữu hạn)"
     return val, "VALID"
 
 
@@ -48,28 +62,45 @@ def compute_axis_peak(signal):
     ok, data = _check_valid_signal(signal)
     if not ok:
         return None, data
-    x_dyn = data - np.mean(data)
-    val = float(np.max(np.abs(x_dyn)))
+    centered, scale, _ = centered_normalized(data)
+    val = rescale_finite(float(np.max(np.abs(centered))), scale)
+    if val is None:
+        return None, "NOT_COMPUTABLE (Peak không hữu hạn)"
     return val, "VALID"
 
 
 def compute_axis_crest(peak_val, rms_val):
-    if peak_val is None or rms_val is None:
-        return None, "NOT_COMPUTABLE (Thiếu Peak hoặc RMS)"
-    if rms_val <= 1e-6:
+    peak = finite_scalar(peak_val)
+    rms = finite_scalar(rms_val)
+    if peak is None or rms is None:
+        return None, "NOT_COMPUTABLE (Peak hoặc RMS phải là scalar hữu hạn)"
+    if peak < 0:
+        return None, "NOT_COMPUTABLE (Peak không được âm)"
+    if rms <= 1e-6:
         return None, "NOT_COMPUTABLE (RMS quá nhỏ <= 1e-6)"
-    return float(peak_val / rms_val), "VALID"
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        value = float(peak / rms)
+    if not np.isfinite(value):
+        return None, "NOT_COMPUTABLE (Crest factor không hữu hạn)"
+    return value, "VALID"
 
 
 def compute_axis_kurtosis(signal):
     ok, data = _check_valid_signal(signal)
     if not ok:
         return None, data
-    x_dyn = data - np.mean(data)
-    std = float(np.std(x_dyn))
-    if std <= 1e-6:
+    centered, scale, _ = centered_normalized(data)
+    std_normalized = float(np.sqrt(np.mean(centered**2)))
+    std = rescale_finite(std_normalized, scale)
+    if std is None:
+        return None, "NOT_COMPUTABLE (Độ lệch chuẩn không hữu hạn)"
+    if std <= 1e-6 or std_normalized == 0:
         return None, "NOT_COMPUTABLE (Độ lệch chuẩn quá nhỏ <= 1e-6)"
-    kurt = float(np.mean(x_dyn**4) / (std**4))
+    with np.errstate(over="ignore", invalid="ignore"):
+        standardized = centered / std_normalized
+        kurt = float(np.mean(standardized**4))
+    if not np.isfinite(kurt):
+        return None, "NOT_COMPUTABLE (Kurtosis không hữu hạn)"
     return kurt, "VALID"
 
 
@@ -100,8 +131,12 @@ def extract_vibration_time_features(acc_x, acc_y, acc_z):
 
     # F04: Dynamic Vector RMS
     if aligned:
-        res["F04"] = float(np.sqrt(f01**2 + f02**2 + f03**2))
-        res["F04_STATUS"] = "VALID"
+        res["F04"] = float(np.hypot(np.hypot(f01, f02), f03))
+        res["F04_STATUS"] = (
+            "VALID" if np.isfinite(res["F04"]) else "NOT_COMPUTABLE (Vector RMS không hữu hạn)"
+        )
+        if res["F04_STATUS"] != "VALID":
+            res["F04"] = None
     else:
         res["F04"] = None
         res["F04_STATUS"] = vector_error
@@ -116,12 +151,21 @@ def extract_vibration_time_features(acc_x, acc_y, acc_z):
 
     # F08: Vector Peak: max(sqrt(x_dyn^2 + y_dyn^2 + z_dyn^2))
     if aligned:
-        xd = x_arr - np.mean(x_arr)
-        yd = y_arr - np.mean(y_arr)
-        zd = z_arr - np.mean(z_arr)
-        vec_mag = np.sqrt(xd**2 + yd**2 + zd**2)
-        res["F08"] = float(np.max(vec_mag))
-        res["F08_STATUS"] = "VALID"
+        centered_axes = [centered_normalized(axis)[:2] for axis in (x_arr, y_arr, z_arr)]
+        scale = max(axis_scale for _, axis_scale in centered_axes)
+        if scale == 0.0:
+            vec_peak_normalized = 0.0
+        else:
+            xd, yd, zd = (
+                centered * (axis_scale / scale)
+                for centered, axis_scale in centered_axes
+            )
+            vec_mag = np.hypot(np.hypot(xd, yd), zd)
+            vec_peak_normalized = float(np.max(vec_mag))
+        res["F08"] = rescale_finite(vec_peak_normalized, scale)
+        res["F08_STATUS"] = (
+            "VALID" if res["F08"] is not None else "NOT_COMPUTABLE (Vector peak không hữu hạn)"
+        )
     else:
         res["F08"] = None
         res["F08_STATUS"] = vector_error
@@ -133,9 +177,16 @@ def extract_vibration_time_features(acc_x, acc_y, acc_z):
 
     # F12: Vector Peak-to-Peak: max(vec_raw) - min(vec_raw)
     if aligned:
-        raw_vec = np.sqrt(x_arr**2 + y_arr**2 + z_arr**2)
-        res["F12"] = float(np.max(raw_vec) - np.min(raw_vec))
-        res["F12_STATUS"] = "VALID"
+        scale = max(float(np.max(np.abs(axis))) for axis in (x_arr, y_arr, z_arr))
+        if scale == 0.0:
+            range_normalized = 0.0
+        else:
+            raw_vec = np.hypot(np.hypot(x_arr / scale, y_arr / scale), z_arr / scale)
+            range_normalized = float(np.max(raw_vec) - np.min(raw_vec))
+        res["F12"] = rescale_finite(range_normalized, scale)
+        res["F12_STATUS"] = (
+            "VALID" if res["F12"] is not None else "NOT_COMPUTABLE (Vector peak-to-peak không hữu hạn)"
+        )
     else:
         res["F12"] = None
         res["F12_STATUS"] = vector_error

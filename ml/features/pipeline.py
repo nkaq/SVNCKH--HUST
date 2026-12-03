@@ -14,6 +14,7 @@ from .current import extract_current_features
 from .rpm import extract_rpm_features
 from .thermal import compute_motor_thermal_features, compute_ambient_features
 from .fusion import extract_fusion_features
+from ._numeric import finite_scalar
 
 SCHEMA_VERSION = "0.2.0-proposed"
 
@@ -107,6 +108,15 @@ def extract_all_50_features(data_packet, config=None):
         fid = f"F{i:02d}"
         status_key = f"{fid}_STATUS"
         st = features.get(status_key)
+        if st is None:
+            st = "NOT_COMPUTABLE (MISSING_STATUS)"
+        if st == "VALID":
+            if finite_scalar(features.get(fid)) is None:
+                features[fid] = None
+                st = "NOT_COMPUTABLE (NONFINITE_FEATURE_OUTPUT)"
+        else:
+            features[fid] = None
+        features[status_key] = st
         is_ok = 1 if st == "VALID" else 0
         validity_mask[fid] = is_ok
         if is_ok:

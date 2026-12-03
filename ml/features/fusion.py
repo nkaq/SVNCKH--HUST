@@ -10,31 +10,39 @@ Mục đích: Tính toán 2 đặc trưng kết hợp đa kênh (F49, F50) theo 
 import numpy as np
 from scipy import signal as sp_signal
 
+from ._numeric import centered_normalized, finite_scalar, finite_vector
+
 
 def _finite_vector(values):
-    try:
-        data = np.asarray(values, dtype=float)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return data if data.ndim == 1 and np.all(np.isfinite(data)) else None
+    return finite_vector(values)
 
 
 def _positive_finite(value):
-    return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool) and (
-        np.isfinite(value) and value > 0
-    )
+    numeric = finite_scalar(value)
+    return numeric is not None and numeric > 0
 
 
 def _validate_ambient_history(history):
     if history is None:
         return []
-    try:
-        samples = [(float(event["t"]), float(event["val"])) for event in history]
-    except (TypeError, ValueError, KeyError, IndexError, OverflowError):
+    if isinstance(history, (str, bytes, dict)):
         return None
+    try:
+        iterator = iter(history)
+    except TypeError:
+        return None
+    samples = []
+    for event in iterator:
+        if not isinstance(event, dict):
+            return None
+        timestamp = finite_scalar(event.get("t"))
+        value = finite_scalar(event.get("val"))
+        if timestamp is None or value is None or not -40.0 <= value <= 80.0:
+            return None
+        samples.append((timestamp, value))
     previous = -np.inf
     for timestamp, value in samples:
-        if not np.isfinite(timestamp) or not np.isfinite(value) or timestamp <= previous:
+        if timestamp <= previous:
             return None
         previous = timestamp
     return samples
@@ -70,6 +78,8 @@ def compute_f49_median_causal_thermal_delta(temp_motor_samples, temp_motor_times
     motor = _finite_vector(temp_motor_samples)
     timestamps = _finite_vector(temp_motor_timestamps)
     if motor is None:
+        return None, "NOT_COMPUTABLE (INVALID_MOTOR_TEMPERATURE)"
+    if np.any(motor < -20.0) or np.any(motor > 180.0):
         return None, "NOT_COMPUTABLE (INVALID_MOTOR_TEMPERATURE)"
     if timestamps is None or np.any(timestamps[1:] <= timestamps[:-1]):
         return None, "NOT_COMPUTABLE (INVALID_TIMEBASE: motor)"
@@ -109,7 +119,7 @@ def compute_f50_synchronized_coherence_1x(vib_signal, vib_timestamps_sec,
 
     if not np.isclose(fs_vib, fs_cur, rtol=1e-9, atol=0.0):
         return None, "NOT_COMPUTABLE (SAMPLING_RATE_MISMATCH)"
-    fs = float(fs_vib)
+    fs = fs_vib
 
     x, y = _finite_vector(vib_signal), _finite_vector(cur_signal)
     t_vib, t_cur = _finite_vector(vib_timestamps_sec), _finite_vector(cur_timestamps_sec)
@@ -123,10 +133,15 @@ def compute_f50_synchronized_coherence_1x(vib_signal, vib_timestamps_sec,
     if N < 256:
         return None, "NOT_COMPUTABLE (INSUFFICIENT_SAMPLES: Welch requires 256)"
 
-    sync_tolerance_sec = sync_tolerance_us * 1e-6
+    fs_vib = float(fs_vib)
+    fs_cur = float(fs_cur)
+    sync_tolerance_sec = float(sync_tolerance_us) * 1e-6
+    harmonic_tol_hz = float(harmonic_tol_hz)
     # Stay below half a sample even when cross-channel sync tolerance is larger.
     for timestamps, rate in ((t_vib, fs_vib), (t_cur, fs_cur)):
         period = 1.0 / float(rate)
+        if not np.isfinite(period) or period <= 0:
+            return None, "NOT_COMPUTABLE (INVALID_CONFIG: sampling period)"
         grid_tolerance = min(sync_tolerance_sec, period / 4)
         with np.errstate(over="ignore", invalid="ignore"):
             relative_time = timestamps - timestamps[0]
@@ -146,11 +161,20 @@ def compute_f50_synchronized_coherence_1x(vib_signal, vib_timestamps_sec,
         return None, "NOT_COMPUTABLE (SYNC_FAILED)"
 
     # 2. Kiểm tra Welch Segments
-    with np.errstate(over="ignore", invalid="ignore"):
-        x = x - np.mean(x)
-        y = y - np.mean(y)
-        std_x, std_y = np.std(x), np.std(y)
-    if not np.isfinite(std_x) or not np.isfinite(std_y) or min(std_x, std_y) < 1e-6:
+    centered_signals = []
+    for values in (x, y):
+        centered, scale, _ = centered_normalized(values)
+        std_normalized = float(np.std(centered))
+        if (
+            not np.isfinite(std_normalized)
+            or std_normalized <= 0
+            or scale <= 1e-6 / std_normalized
+        ):
+            return None, "NOT_COMPUTABLE (INVALID_SIGNAL_VARIANCE)"
+        centered_signals.append(centered)
+    x, y = centered_signals
+
+    if not np.all(np.isfinite(x)) or not np.all(np.isfinite(y)):
         return None, "NOT_COMPUTABLE (INVALID_SIGNAL_VARIANCE)"
 
     # Đảm bảo nperseg nhỏ hơn N để có ít nhất 3 segments với overlap 50%
@@ -160,12 +184,19 @@ def compute_f50_synchronized_coherence_1x(vib_signal, vib_timestamps_sec,
     if n_segments < 3:
         return None, f"NOT_COMPUTABLE (Số segments Welch {n_segments} < 3, không đủ tin cậy thống kê)"
 
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        freqs, cxy = sp_signal.coherence(x, y, fs=fs, window="hann", nperseg=nperseg, noverlap=step)
+    try:
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            freqs, cxy = sp_signal.coherence(
+                x, y, fs=fs, window="hann", nperseg=nperseg, noverlap=step
+            )
+    except (ValueError, FloatingPointError, OverflowError):
+        return None, "NOT_COMPUTABLE (WELCH_NUMERICAL_FAILURE)"
+    if not np.all(np.isfinite(freqs)):
+        return None, "NOT_COMPUTABLE (INVALID_FREQUENCY_GRID)"
 
     # 3. Đánh giá tại tần số 1X
-    f1x = rpm / 60.0
-    delta = float(harmonic_tol_hz)
+    f1x = float(rpm) / 60.0
+    delta = harmonic_tol_hz
     if not 0 < f1x <= fs / 2:
         return None, "NOT_COMPUTABLE (1X_OUTSIDE_NYQUIST)"
     mask = (freqs > 0) & (freqs >= f1x - delta) & (freqs <= f1x + delta)

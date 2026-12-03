@@ -22,6 +22,42 @@ from ml.features.fusion import (
 from ml.features.pipeline import extract_all_50_features
 
 
+def test_dynamic_rms_preserves_small_variation_on_large_dc_level():
+    signal = np.tile([1e16, 1e16 + 2.0], 32)
+    features = extract_vibration_time_features(signal, np.zeros_like(signal), np.zeros_like(signal))
+
+    assert features["F01_STATUS"] == "VALID"
+    assert features["F01"] == 1.0
+
+
+def test_dynamic_features_are_invariant_to_dc_offsets():
+    rng = np.random.default_rng(20261203)
+    base = rng.normal(0.0, 0.75, 256)
+    shifted = base + 1e6
+    zeros = np.zeros_like(base)
+    original = extract_vibration_time_features(base, zeros, zeros)
+    offset = extract_vibration_time_features(shifted, zeros, zeros)
+
+    for fid in ("F01", "F04", "F05", "F08", "F09", "F13"):
+        assert original[f"{fid}_STATUS"] == offset[f"{fid}_STATUS"] == "VALID"
+        assert np.isclose(original[fid], offset[fid], rtol=1e-10, atol=1e-10)
+
+    original_current = extract_current_features(
+        base, fs=256.0, rpm=60.0, harmonic_tol_hz=1.0,
+        current_search_band_hz=(1.0, 100.0)
+    )
+    offset_current = extract_current_features(
+        shifted, fs=256.0, rpm=60.0, harmonic_tol_hz=1.0,
+        current_search_band_hz=(1.0, 100.0)
+    )
+    for fid in ("F27", "F29", "F31", "F32", "F33", "F34"):
+        assert original_current[f"{fid}_STATUS"] == offset_current[f"{fid}_STATUS"]
+        if original_current[f"{fid}_STATUS"] == "VALID":
+            assert np.isclose(
+                original_current[fid], offset_current[fid], rtol=1e-9, atol=1e-9
+            )
+
+
 def test_1_spectral_amplitude_and_psd_scaling():
     """
     Test 1: Sửa lỗi scale biên độ và One-Sided PSD.
@@ -472,14 +508,15 @@ def test_rpm_rejects_non_finite_timestamps_intervals_and_results(timestamps):
         assert "NOT_COMPUTABLE" in features[f"{fid}_STATUS"]
 
 
-def test_rpm_non_finite_derived_statistics_are_not_marked_valid():
+def test_rpm_extreme_finite_intervals_produce_stable_finite_statistics():
     features = extract_rpm_features([0.0, 1e-200, 3e-200], pulses_per_rev=1)
 
     assert features["F35_STATUS"] == "VALID"
-    assert features["F37"] is None
-    assert "NOT_COMPUTABLE" in features["F37_STATUS"]
-    assert features["F40"] is None
-    assert "NOT_COMPUTABLE" in features["F40_STATUS"]
+    assert np.isclose(features["F35"], 4e201)
+    assert features["F37_STATUS"] == "VALID"
+    assert np.isclose(features["F37"], np.sqrt(2) * 1e201)
+    assert features["F40_STATUS"] == "VALID"
+    assert np.isclose(features["F40"], np.sqrt(2) / 4)
 
 
 def test_f34_low_rpm_does_not_use_dc_bin():

@@ -58,3 +58,40 @@ def test_baseline_skips_unscorable_features_and_handles_fractional_bins():
         HealthyBaselineModel(rpm_bin_width=0)
     with pytest.raises(ValueError, match="threshold_z"):
         model.score_anomaly({"F01": 2}, 100, np.nan)
+
+
+def test_baseline_only_fits_and_scores_registered_feature_ids():
+    model = HealthyBaselineModel(rpm_bin_width=100.0).fit([
+        {"rpm": 50.0, "features": {"F01": 1.0, "F51": 100.0}},
+        {"rpm": 60.0, "features": {"F01": 3.0, "F51": 200.0}},
+    ])
+
+    assert set(model.distributions["RPM_0_100"]["mean"]) == {"F01"}
+    assert model.score_anomaly({"F51": 150.0}, 55.0, 3.0) == (
+        None, "NO_SCORABLE_FEATURES", {}
+    )
+
+
+@pytest.mark.parametrize(
+    "training_rows",
+    [
+        None,
+        7,
+        [],
+        [7],
+        [{"rpm": 50.0}],
+        [{"rpm": 50.0, "features": []}],
+    ],
+)
+def test_baseline_fit_rejects_malformed_training_containers_and_rows(training_rows):
+    model = HealthyBaselineModel(rpm_bin_width=100.0)
+    model.fit([
+        {"rpm": 50.0, "features": {"F01": 1.0}},
+        {"rpm": 60.0, "features": {"F01": 3.0}},
+    ])
+    before = model.distributions
+
+    with pytest.raises(ValueError, match="healthy_samples"):
+        model.fit(training_rows)
+
+    assert model.distributions == before

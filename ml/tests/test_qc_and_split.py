@@ -215,6 +215,80 @@ def test_timebase_accepts_uint_upper_bounds_and_uint32_rollover():
     assert result["contiguous"] is True
 
 
+def test_empty_timebase_window_is_rejected_by_both_qc_apis():
+    result = evaluate_timebase_qc([], [], session_id="S")
+
+    assert result["status"] == QC_FAILED_TIMEBASE
+    assert result["is_valid"] is False
+    assert result["coverage"] == 0.0
+    assert result["contiguous"] is False
+
+    is_valid, events, missing_samples = check_timebase_qc([], [], session_id="S")
+    assert is_valid is False
+    assert any("EMPTY_TIMEBASE_WINDOW" in event for event in events)
+    assert missing_samples == 0
+
+
+@pytest.mark.parametrize(
+    "indices,timestamps",
+    [
+        (1, [1]),
+        ({"0": 0}, [1]),
+        ("12", [1, 2]),
+        ([[0], [1]], [1, 2]),
+        ([0, 1], np.array([[1, 2]], dtype=np.uint64)),
+    ],
+)
+def test_timebase_rejects_malformed_containers_without_raising(indices, timestamps):
+    result = evaluate_timebase_qc(indices, timestamps, session_id="S")
+    assert result["is_valid"] is False
+    assert result["status"] == QC_FAILED_TIMEBASE
+
+
+@pytest.mark.parametrize("session_id", ["", "   ", [""], [True]])
+def test_single_sample_requires_valid_session_metadata(session_id):
+    result = evaluate_timebase_qc([0], [0], session_id=session_id)
+    assert result["is_valid"] is False
+    assert result["status"] == QC_FAILED_MISSING_METADATA
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [5.0, {"x": 1}, "123", [[1.0, 2.0]] * 64, [True] * 64, [True, 1.0] * 32],
+)
+def test_signal_qc_rejects_malformed_containers_without_raising(signal):
+    is_valid, status, cleaned = check_signal_qc(signal)
+    assert is_valid is False
+    assert cleaned is None
+    assert "INVALID_SIGNAL" in status
+
+
+def test_qc_rejects_invalid_configuration_types():
+    with pytest.raises(ValueError):
+        evaluate_timebase_qc([0, 1], [1, 2], session_id="S", min_coverage=True)
+    with pytest.raises(ValueError):
+        evaluate_timebase_qc([0, 1], [1, 2], session_id="S", rollover_modulo=True)
+    with pytest.raises(ValueError):
+        check_signal_qc(np.arange(64), clipping_limit=np.array([1.0, 2.0]))
+
+
+def test_signal_qc_uses_finite_statistics_for_extreme_finite_values():
+    signal = np.tile([1e308, -1e308], 32)
+    is_valid, status, cleaned = check_signal_qc(signal)
+    assert is_valid is True
+    assert status == QC_VALID
+    assert np.all(np.isfinite(cleaned))
+
+
+def test_single_sample_timebase_remains_valid():
+    result = evaluate_timebase_qc([0], [0], session_id="S")
+
+    assert result["status"] == QC_VALID
+    assert result["is_valid"] is True
+    assert result["coverage"] == 1.0
+    assert result["contiguous"] is True
+
+
 def _clean_frame(n=128, seed=0):
     rng = np.random.default_rng(seed)
     return {
@@ -275,12 +349,54 @@ def test_parser_duplicate_timestamp_and_session_change_are_invalid():
 
 
 def test_parser_legacy_timestamps_ms_are_rounded_not_truncated():
-    """timestamps_ms legacy -> µs có làm tròn: 1.001 ms phải thành 1001 µs (không phải 1000)."""
+    """Làm tròn giữ hai timestamp gần nhau riêng biệt: 1.0004 ms -> 1000 µs, 1.0006 ms -> 1001 µs."""
     frame = _clean_frame()
     del frame["timestamps_us"]
-    frame["timestamps_ms"] = [i * 1.001 for i in range(128)]
+    frame["timestamps_ms"] = [1.0004, 1.0006] + [i + 0.0006 for i in range(2, 128)]
     out = TelemetryParser().parse_acquisition_frame(frame)
     assert out["is_valid"] is True  # không sinh timestamp trùng/lùi do cắt cụt
+    assert out["timebase_status"] == QC_VALID
+    assert out["coverage"] == 1.0 and out["contiguous"] is True
+
+
+@pytest.mark.parametrize(
+    "invalid_timestamp",
+    [np.nan, np.inf, "invalid", -1, 2**64, None, 10**1000],
+    ids=["nan", "infinity", "invalid-string", "negative", "uint64-overflow", "type-error", "float-overflow"],
+)
+def test_parser_rejects_invalid_legacy_timestamps_without_raising(invalid_timestamp):
+    frame = _clean_frame()
+    del frame["timestamps_us"]
+    timestamps_ms = [index * 1.001 for index in range(128)]
+    timestamps_ms[10] = invalid_timestamp
+    frame["timestamps_ms"] = timestamps_ms
+
+    result = TelemetryParser().parse_acquisition_frame(frame)
+
+    assert result["is_valid"] is False
+    assert result["overall_status"] == QC_FAILED_TIMEBASE
+    assert "timestamps_ms" in result["error"]
+
+
+def test_parser_rejects_bool_and_numeric_string_legacy_timestamps():
+    for invalid in (True, "1.25"):
+        frame = _clean_frame()
+        del frame["timestamps_us"]
+        frame["timestamps_ms"] = [index + 0.1 for index in range(128)]
+        frame["timestamps_ms"][5] = invalid
+        result = TelemetryParser().parse_acquisition_frame(frame)
+        assert result["is_valid"] is False
+        assert result["overall_status"] == QC_FAILED_TIMEBASE
+
+
+def test_parser_rejects_empty_timebase_window_with_qc_details():
+    result = TelemetryParser().parse_acquisition_frame(_clean_frame(n=0))
+
+    assert result["is_valid"] is False
+    assert result["overall_status"] == QC_FAILED_TIMEBASE
+    assert result["timebase_status"] == QC_FAILED_TIMEBASE
+    assert result["coverage"] == 0.0
+    assert result["contiguous"] is False
 
 
 def test_parser_rejects_missing_metadata():
@@ -294,6 +410,54 @@ def test_parser_rejects_missing_metadata():
     result = parser.parse_acquisition_frame(raw)
     assert result["is_valid"] is False
     assert result["overall_status"] == QC_FAILED_MISSING_METADATA
+
+
+@pytest.mark.parametrize(
+    "field,value,expected_status",
+    [
+        ("recording_id", "   ", QC_FAILED_MISSING_METADATA),
+        ("session_id", " ", QC_FAILED_MISSING_METADATA),
+        ("session_id", True, QC_FAILED_MISSING_METADATA),
+        ("session_id", ["S"] * 127, QC_FAILED_LENGTH_MISMATCH),
+    ],
+)
+def test_parser_rejects_invalid_metadata_before_signal_processing(field, value, expected_status):
+    frame = _clean_frame()
+    frame[field] = value
+    result = TelemetryParser().parse_acquisition_frame(frame)
+    assert result["is_valid"] is False
+    assert result["overall_status"] == expected_status
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("sample_indices", 5),
+        ("sample_indices", {"0": 0}),
+        ("sample_indices", "0123"),
+        ("timestamps_us", np.zeros((128, 1), dtype=np.uint64)),
+        ("acc_x", 3.0),
+        ("acc_y", {"samples": []}),
+        ("acc_z", [[0.0] * 128]),
+    ],
+)
+def test_parser_rejects_malformed_containers_without_raising(field, value):
+    frame = _clean_frame()
+    frame[field] = value
+    result = TelemetryParser().parse_acquisition_frame(frame)
+    assert result["is_valid"] is False
+    assert result["overall_status"] != QC_VALID
+
+
+def test_parser_rejects_mixed_bool_numeric_channel_before_numpy_coercion():
+    frame = _clean_frame()
+    frame["acc_x"] = [True, 1.0] * 64
+
+    result = TelemetryParser().parse_acquisition_frame(frame)
+
+    assert result["is_valid"] is False
+    assert result["overall_status"] == "QC_FAILED"
+    assert "acc_x" in result["error"]
 
 
 def test_thermal_f44_requires_more_than_one_sample():

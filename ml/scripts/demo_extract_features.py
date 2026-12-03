@@ -35,14 +35,35 @@ def run_demo(csv_file_path):
     print(f"1. Đã đọc file: {len(df)} mẫu dữ liệu ({len(df)/1000.0:.1f} giây), {len(df_dht)} lần đọc DHT22")
 
     # 2. Kiểm tra QC sơ bộ (tín hiệu + timebase)
-    ok_x, st_x, _ = check_signal_qc(df["acc_x"].values)
-    ok_i, st_i, _ = check_signal_qc(df["current"].values)
+    channel_qc = {
+        name: check_signal_qc(df[name].values)
+        for name in ("acc_x", "acc_y", "acc_z", "current")
+    }
     tb = evaluate_timebase_qc(df["sample_index"].values, df["timestamp_us"].values, session_id="DEMO_SESSION")
     print(f"2. Kiểm tra chất lượng (QC):")
-    print(f"   - Rung động X : {st_x}")
-    print(f"   - Dòng điện   : {st_i}")
+    for name, (_, status, _) in channel_qc.items():
+        print(f"   - {name:<10}: {status}")
     print(f"   - Timebase    : {tb['status']} (coverage={tb['coverage']:.4f}, contiguous={tb['contiguous']})")
-    if not (ok_x and ok_i and tb["is_valid"]):
+    thermal_ok = (
+        np.all(np.isfinite(df["temp_motor"].values))
+        and np.all((-20.0 <= df["temp_motor"].values) & (df["temp_motor"].values <= 180.0))
+    )
+    dht_values_ok = (
+        np.all(np.isfinite(df_dht["temp_ambient"].values))
+        and np.all((-40.0 <= df_dht["temp_ambient"].values) & (df_dht["temp_ambient"].values <= 80.0))
+        and np.all(np.isfinite(df_dht["humidity_ambient"].values))
+        and np.all((0.0 <= df_dht["humidity_ambient"].values) & (df_dht["humidity_ambient"].values <= 100.0))
+    )
+    dht_timestamps = df_dht["timestamp_us"].values
+    dht_timebase_ok = (
+        dht_timestamps.ndim == 1
+        and np.all(np.isfinite(dht_timestamps))
+        and (dht_timestamps.size < 2 or np.all(np.diff(dht_timestamps) > 0))
+    )
+    print(f"   - Motor temperature: {'VALID' if thermal_ok else 'QC_FAILED'}")
+    print(f"   - DHT22 values/timebase: {'VALID' if dht_values_ok and dht_timebase_ok else 'QC_FAILED'}")
+    if not (all(result[0] for result in channel_qc.values()) and tb["is_valid"]
+            and thermal_ok and dht_values_ok and dht_timebase_ok):
         print("   -> Window không đạt QC, dừng demo (không đưa window lỗi vào pipeline).")
         return
 
