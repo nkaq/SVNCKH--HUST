@@ -1,0 +1,213 @@
+"""
+Module: ml/preprocessing/qc.py
+Mục đích: Lớp kiểm soát chất lượng tín hiệu (Quality Control - QC Layer).
+
+Giả định timebase (PROPOSED, chưa được EE2/MS2 phê duyệt chính thức):
+  - sample_index: uint32 (tràn tại 2^32), timestamp_us: uint64 đơn điệu.
+  - Schema gói tin EE2 -> IT2 chính thức: PENDING cross-team agreement.
+
+Chính sách QC timebase (V0.2-PROPOSED):
+  - Duplicate timestamp/sample_index, timestamp đi lùi, reboot/reset, đổi session  -> window KHÔNG hợp lệ.
+  - Mất mẫu (gap):
+      * chưa có chính sách min_coverage (None)  -> window KHÔNG hợp lệ (QC_FAILED_GAP).
+      * có min_coverage và coverage >= min_coverage -> window hợp lệ nhưng status = QC_WARNING_GAP
+        (KHÔNG BAO GIỜ trả VALID mơ hồ), cờ contiguous=False.
+      * coverage < min_coverage -> QC_FAILED_COVERAGE.
+    Lưu ý: các feature phổ (F16-F24, F33, F34, F50) giả định lấy mẫu liên tục; cửa sổ có gap
+    chỉ nên dùng cho các feature phổ khi đã có chính sách xử lý gap được phê duyệt (PENDING).
+"""
+
+import numpy as np
+
+# Các mã trạng thái QC chuẩn
+QC_VALID = "VALID"
+QC_FAILED_NAN = "QC_FAILED_NAN"
+QC_FAILED_INF = "QC_FAILED_INF"
+QC_FAILED_EMPTY = "QC_FAILED_EMPTY"
+QC_CLIPPING = "QC_CLIPPING"
+QC_STALE_SIGNAL = "STALE_INPUT"
+QC_INSUFFICIENT_LEN = "INSUFFICIENT_SAMPLES"
+QC_GAP_DETECTED = "GAP_DETECTED"
+QC_BACKWARD_TIME = "BACKWARD_TIMESTAMP"
+QC_DUPLICATE_SAMPLE = "DUPLICATE_SAMPLE"
+QC_RESET_DETECTED = "REBOOT_OR_RESET_DETECTED"
+QC_SESSION_CHANGED = "SESSION_CHANGED_BOUNDARY"
+QC_FAILED_LENGTH_MISMATCH = "QC_FAILED_LENGTH_MISMATCH"
+QC_FAILED_MISSING_METADATA = "QC_FAILED_MISSING_METADATA"
+
+# Trạng thái cấp window của timebase
+QC_MISSING_TIMEBASE_DATA = "MISSING_TIMEBASE_DATA"
+QC_FAILED_TIMEBASE = "QC_FAILED_TIMEBASE"      # duplicate / backward / reset / đổi session
+QC_FAILED_GAP = "QC_FAILED_GAP"                # có gap, chưa có chính sách min_coverage
+QC_WARNING_GAP = "QC_WARNING_GAP"              # có gap nhưng coverage >= min_coverage
+QC_FAILED_COVERAGE = "QC_FAILED_COVERAGE"      # coverage < min_coverage
+
+# Firmware EE2 uint32_t rollover
+UINT32_MODULO = 4294967296  # 2^32
+
+
+def check_signal_qc(signal, min_samples=64, clipping_limit=None, stale_threshold=1e-6):
+    """Kiểm tra chất lượng tín hiệu cảm biến vật lý."""
+    if signal is None:
+        return False, QC_FAILED_EMPTY, None
+
+    try:
+        data = np.asarray(signal, dtype=float)
+    except Exception:
+        return False, QC_FAILED_EMPTY, None
+
+    if len(data) == 0:
+        return False, QC_FAILED_EMPTY, None
+
+    if len(data) < min_samples:
+        return False, f"{QC_INSUFFICIENT_LEN} (Có {len(data)}, cần >= {min_samples})", None
+
+    if np.any(np.isnan(data)):
+        return False, QC_FAILED_NAN, None
+
+    if np.any(np.isinf(data)):
+        return False, QC_FAILED_INF, None
+
+    # Kiểm tra flatline (cảm biến treo)
+    std_val = float(np.std(data))
+    if std_val < stale_threshold:
+        return False, f"{QC_STALE_SIGNAL} (std={std_val:.2e} < {stale_threshold})", None
+
+    # Kiểm tra clipping nếu có cấu hình
+    if clipping_limit is not None and clipping_limit > 0:
+        max_abs = float(np.max(np.abs(data)))
+        if max_abs >= (clipping_limit * 0.99):
+            return False, f"{QC_CLIPPING} (Biên độ {max_abs:.2f} chạm ngưỡng xén {clipping_limit:.2f})", data
+
+    return True, QC_VALID, data
+
+
+def evaluate_timebase_qc(sample_indices, timestamps_us, session_id=None,
+                         min_coverage=None, rollover_modulo=UINT32_MODULO):
+    """
+    Đánh giá toàn vẹn timebase của một window. Trả về dict:
+      status          : mã trạng thái cấp window (QC_VALID / QC_WARNING_GAP / QC_FAILED_*)
+      is_valid        : True chỉ khi window được phép dùng để trích feature
+      events          : danh sách sự kiện chi tiết
+      missing_samples : số mẫu bị mất (gap)
+      coverage        : N_nhận / (N_nhận + missing_samples), None nếu không tính được
+      contiguous      : True nếu không có gap
+      session_changed : True nếu window vượt qua ranh giới session/reboot
+
+    min_coverage: ngưỡng coverage tối thiểu (0 < x <= 1) để chấp nhận window có gap.
+                  None = chưa có chính sách -> mọi gap đều làm window không hợp lệ.
+                  (Giá trị cụ thể là PENDING, không có default.)
+    """
+    if min_coverage is not None and not (0.0 < float(min_coverage) <= 1.0):
+        raise ValueError("min_coverage phải nằm trong (0, 1] hoặc None")
+
+    def _result(status, is_valid, events, missing=0, coverage=None, contiguous=False, session_changed=False):
+        return {
+            "status": status,
+            "is_valid": is_valid,
+            "events": events,
+            "missing_samples": missing,
+            "coverage": coverage,
+            "contiguous": contiguous,
+            "session_changed": session_changed,
+        }
+
+    if sample_indices is None or timestamps_us is None:
+        return _result(QC_MISSING_TIMEBASE_DATA, False, [QC_MISSING_TIMEBASE_DATA])
+
+    if len(sample_indices) != len(timestamps_us):
+        return _result(QC_FAILED_LENGTH_MISMATCH, False, [QC_FAILED_LENGTH_MISMATCH])
+
+    N = len(sample_indices)
+    if N < 2:
+        return _result(QC_VALID, True, [QC_VALID], 0, 1.0, True)
+
+    # Ép về int Python: tránh wrap-around của numpy uint32/uint64 khi trừ (timestamp đi lùi bị che)
+    # và tránh OverflowError khi so với 2^32.
+    idx = [int(v) for v in sample_indices]
+    ts = [int(v) for v in timestamps_us]
+
+    events = []
+    missing_samples = 0
+    hard_fail = False        # duplicate / backward / reset / session change / thiếu metadata
+    session_changed = False
+
+    # Kiểm tra metadata session
+    if session_id is None:
+        events.append(QC_FAILED_MISSING_METADATA)
+        return _result(QC_FAILED_MISSING_METADATA, False, events)
+
+    is_sequence = hasattr(session_id, "__len__") and not isinstance(session_id, (str, bytes))
+    has_session_array = is_sequence and len(session_id) == N
+    if is_sequence and not has_session_array:
+        events.append(f"{QC_FAILED_LENGTH_MISMATCH} (session_id có {len(session_id)} phần tử, cần {N})")
+        return _result(QC_FAILED_LENGTH_MISMATCH, False, events)
+
+    for i in range(1, N):
+        # 0. Kiểm tra thay đổi session / reboot: window không được chạy xuyên ranh giới
+        session_jump = False
+        if has_session_array and session_id[i] != session_id[i - 1]:
+            events.append(f"{QC_SESSION_CHANGED} (Session {session_id[i-1]} -> {session_id[i]} tại vị trí {i})")
+            session_jump = True
+            session_changed = True
+            hard_fail = True
+
+        # 1. Kiểm tra timestamp_us
+        dt_us = ts[i] - ts[i - 1]
+        if dt_us < 0:
+            if session_jump:
+                events.append(f"SESSION_RESET_TIMESTAMP tại vị trí {i}")
+            else:
+                events.append(f"{QC_BACKWARD_TIME} tại vị trí {i} (dt={dt_us}us)")
+                hard_fail = True
+        elif dt_us == 0:
+            # Timestamp trùng lặp: timebase không còn đơn điệu nghiêm ngặt -> không hợp lệ
+            events.append(f"{QC_DUPLICATE_SAMPLE} timestamp tại vị trí {i}")
+            hard_fail = True
+
+        # 2. Kiểm tra chuỗi 32-bit sample_index
+        idx_diff = (idx[i] - idx[i - 1]) % rollover_modulo
+        if idx_diff == 1:
+            pass  # Bình thường liên tục (kể cả qua rollover uint32)
+        elif idx_diff == 0:
+            events.append(f"{QC_DUPLICATE_SAMPLE} sample_index={idx[i]}")
+            hard_fail = True
+        elif 1 < idx_diff < (rollover_modulo // 2):
+            gap_len = idx_diff - 1
+            missing_samples += gap_len
+            events.append(f"{QC_GAP_DETECTED} ({gap_len} mẫu mất giữa {idx[i-1]} và {idx[i]})")
+        else:
+            # Nhảy lùi/nhảy lớn bất thường: reboot hoặc reset
+            if session_jump:
+                events.append(f"SESSION_RESET_INDEX tại vị trí {i}")
+            else:
+                events.append(f"{QC_RESET_DETECTED} giữa {idx[i-1]} và {idx[i]}")
+            hard_fail = True
+
+    coverage = N / float(N + missing_samples)
+    contiguous = missing_samples == 0
+
+    if hard_fail:
+        status, is_valid = QC_FAILED_TIMEBASE, False
+    elif contiguous:
+        status, is_valid = QC_VALID, True
+        events.append(QC_VALID)
+    elif min_coverage is None:
+        status, is_valid = QC_FAILED_GAP, False
+    elif coverage < float(min_coverage):
+        status, is_valid = QC_FAILED_COVERAGE, False
+    else:
+        status, is_valid = QC_WARNING_GAP, True
+
+    return _result(status, is_valid, events, missing_samples, coverage, contiguous, session_changed)
+
+
+def check_timebase_qc(sample_indices, timestamps_us, session_id=None, rollover_modulo=UINT32_MODULO,
+                      min_coverage=None):
+    """
+    Giao diện rút gọn (tương thích ngược): trả về (is_valid, events, missing_samples).
+    Dùng evaluate_timebase_qc() để lấy thêm status/coverage/contiguous.
+    """
+    r = evaluate_timebase_qc(sample_indices, timestamps_us, session_id=session_id,
+                             min_coverage=min_coverage, rollover_modulo=rollover_modulo)
+    return r["is_valid"], r["events"], r["missing_samples"]
