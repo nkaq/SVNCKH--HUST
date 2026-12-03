@@ -157,6 +157,64 @@ def test_timebase_numpy_uint_inputs_rollover_and_backward_detection():
     assert any(QC_BACKWARD_TIME in e for e in res_back["events"])
 
 
+@pytest.mark.parametrize(
+    "field,invalid_values,error_token",
+    [
+        ("sample_indices", [-2, -1], "INVALID_SAMPLE_INDEX"),
+        ("sample_indices", [UINT32_MODULO, UINT32_MODULO + 1], "INVALID_SAMPLE_INDEX"),
+        ("sample_indices", [1.0, 2.0], "INVALID_SAMPLE_INDEX"),
+        ("sample_indices", [True, 2], "INVALID_SAMPLE_INDEX"),
+        ("timestamps_us", [-2, -1], "INVALID_TIMESTAMP"),
+        ("timestamps_us", [2**64, 2**64 + 1], "INVALID_TIMESTAMP"),
+        ("timestamps_us", [1000.0, 2000.0], "INVALID_TIMESTAMP"),
+        ("timestamps_us", [True, 2000], "INVALID_TIMESTAMP"),
+    ],
+)
+def test_timebase_rejects_values_outside_unsigned_integer_domains(field, invalid_values, error_token):
+    indices = [1, 2]
+    timestamps = [1000, 2000]
+    if field == "sample_indices":
+        indices = invalid_values
+    else:
+        timestamps = invalid_values
+
+    result = evaluate_timebase_qc(indices, timestamps, session_id="S")
+
+    assert result["is_valid"] is False
+    assert result["status"] == QC_FAILED_TIMEBASE
+    assert any(error_token in event for event in result["events"])
+
+
+@pytest.mark.parametrize(
+    "indices,timestamps,error_token",
+    [
+        ([-1], [1000], "INVALID_SAMPLE_INDEX"),
+        ([1], [-1], "INVALID_TIMESTAMP"),
+    ],
+)
+def test_timebase_validates_unsigned_domains_before_single_sample_shortcut(indices, timestamps, error_token):
+    result = evaluate_timebase_qc(indices, timestamps, session_id="S")
+
+    assert result["is_valid"] is False
+    assert result["status"] == QC_FAILED_TIMEBASE
+    assert any(error_token in event for event in result["events"])
+
+
+def test_timebase_accepts_uint_upper_bounds_and_uint32_rollover():
+    max_uint32 = UINT32_MODULO - 1
+    max_uint64 = 2**64 - 1
+
+    result = evaluate_timebase_qc(
+        [max_uint32 - 1, max_uint32, 0, 1],
+        [max_uint64 - 3, max_uint64 - 2, max_uint64 - 1, max_uint64],
+        session_id="S",
+    )
+
+    assert result["is_valid"] is True
+    assert result["status"] == QC_VALID
+    assert result["contiguous"] is True
+
+
 def _clean_frame(n=128, seed=0):
     rng = np.random.default_rng(seed)
     return {

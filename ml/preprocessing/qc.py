@@ -3,7 +3,7 @@ Module: ml/preprocessing/qc.py
 Mục đích: Lớp kiểm soát chất lượng tín hiệu (Quality Control - QC Layer).
 
 Giả định timebase (PROPOSED, chưa được EE2/MS2 phê duyệt chính thức):
-  - sample_index: uint32 (tràn tại 2^32), timestamp_us: uint64 đơn điệu.
+  - sample_index: uint32 [0, 2^32-1] (tràn tại 2^32), timestamp_us: uint64 [0, 2^64-1] đơn điệu.
   - Schema gói tin EE2 -> IT2 chính thức: PENDING cross-team agreement.
 
 Chính sách QC timebase (V0.2-PROPOSED):
@@ -44,6 +44,23 @@ QC_FAILED_COVERAGE = "QC_FAILED_COVERAGE"      # coverage < min_coverage
 
 # Firmware EE2 uint32_t rollover
 UINT32_MODULO = 4294967296  # 2^32
+UINT32_MAX = UINT32_MODULO - 1
+UINT64_MAX = (1 << 64) - 1
+
+
+def _validate_unsigned_sequence(values, max_value, field_name):
+    integers = []
+    for position, value in enumerate(values):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+            return None, f"INVALID_{field_name} at position {position}: expected an unsigned integer"
+        integer_value = int(value)
+        if not 0 <= integer_value <= max_value:
+            return None, (
+                f"INVALID_{field_name} at position {position}: value {integer_value} "
+                f"outside [0, {max_value}]"
+            )
+        integers.append(integer_value)
+    return integers, None
 
 
 def check_signal_qc(signal, min_samples=64, clipping_limit=None, stale_threshold=1e-6):
@@ -119,13 +136,15 @@ def evaluate_timebase_qc(sample_indices, timestamps_us, session_id=None,
         return _result(QC_FAILED_LENGTH_MISMATCH, False, [QC_FAILED_LENGTH_MISMATCH])
 
     N = len(sample_indices)
+    idx, index_error = _validate_unsigned_sequence(sample_indices, UINT32_MAX, "SAMPLE_INDEX")
+    if index_error is not None:
+        return _result(QC_FAILED_TIMEBASE, False, [index_error])
+    ts, timestamp_error = _validate_unsigned_sequence(timestamps_us, UINT64_MAX, "TIMESTAMP")
+    if timestamp_error is not None:
+        return _result(QC_FAILED_TIMEBASE, False, [timestamp_error])
+
     if N < 2:
         return _result(QC_VALID, True, [QC_VALID], 0, 1.0, True)
-
-    # Ép về int Python: tránh wrap-around của numpy uint32/uint64 khi trừ (timestamp đi lùi bị che)
-    # và tránh OverflowError khi so với 2^32.
-    idx = [int(v) for v in sample_indices]
-    ts = [int(v) for v in timestamps_us]
 
     events = []
     missing_samples = 0
